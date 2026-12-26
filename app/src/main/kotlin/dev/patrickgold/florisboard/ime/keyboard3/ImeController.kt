@@ -695,13 +695,25 @@ class ImeController(
             if (rawWord.isEmpty() || state.editor.info.isRawInputEditor) return false
             val casedWord = fixCase(rawWord, state.flags.inputShiftState)
             val textBefore = state.content.surroundingText.textBefore
-            val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsForGlide(textBefore)
+            val (prevPrevWord, rawPrevWord) = PersonalLanguageModel.extractContextWordsForGlide(textBefore)
             val needsLeadingSpace = state.content.selection.isCollapsed() &&
                 shouldInsertLeadingSpace(textBefore, casedWord)
             val textToEmit = if (needsLeadingSpace) " $casedWord" else casedWord
 
-            super.emitText(textToEmit.asK3String())
-            expectedContentQueue.push(state.content)
+            val isUriField = state.flags.keyVariation == KeyVariation.URI
+            val autoCapStandaloneI = needsLeadingSpace &&
+                (state.flags.keyVariation == KeyVariation.NORMAL || isUriField) &&
+                subtypeManager.activeSubtype.primaryLocale.language.equals("en", ignoreCase = true) &&
+                shouldAutoCapitalizeStandaloneI(textBefore, " ", isUriField = isUriField)
+            val prevWord = if (autoCapStandaloneI) "I" else rawPrevWord
+
+            if (autoCapStandaloneI) {
+                replaceCharactersBeforeCursor(1, "I $casedWord")
+            } else {
+                super.emitText(textToEmit.asK3String())
+                expectedContentQueue.push(state.content)
+                reevaluateInputShiftState()
+            }
             lastGestureCommitLength = textToEmit.length
             lastGestureHadLeadingSpace = needsLeadingSpace
             lastGestureCommittedWord = rawWord
@@ -717,7 +729,6 @@ class ImeController(
                     prevPrevWord = prevPrevWord,
                 )
             }
-            reevaluateInputShiftState()
             return true
         }
 

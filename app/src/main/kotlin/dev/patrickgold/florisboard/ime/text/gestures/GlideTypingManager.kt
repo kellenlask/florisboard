@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 The FlorisBoard Contributors
+ * Copyright (C) 2025-2026 The FlorisBoard Contributors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,20 +18,26 @@ package dev.patrickgold.florisboard.ime.text.gestures
 
 import android.content.Context
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
-import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
+import dev.patrickgold.florisboard.ime.core.Subtype
+import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchLayer
 import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
+import dev.patrickgold.florisboard.inferFlorisApplication
 import dev.patrickgold.florisboard.nlpManager
 import dev.patrickgold.florisboard.subtypeManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.k3lp.lib.text.K3String
 import kotlin.math.min
 
 /**
- * Handles the [GlideTypingClassifier]. Basically responsible for linking [GlideTypingGesture.Detector]
- * with [GlideTypingClassifier].
+ * Handles the [GlideTypingClassifier]. Links gesture pointer tracking on `keyboard3`
+ * with [StatisticalGlideTypingClassifier], [ImeController], and [NlpManager].
  */
 class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     companion object {
@@ -39,43 +45,91 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     }
 
     private val prefs by FlorisPreferenceStore
+    private val appContext = context.inferFlorisApplication()
+    private val imeController get() = appContext.imeController
     private val nlpManager by context.nlpManager()
     private val subtypeManager by context.subtypeManager()
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-    private var glideTypingClassifier = Unit //StatisticalGlideTypingClassifier(context)
+    private val classifierMutex = Mutex()
+    private val glideTypingClassifier = StatisticalGlideTypingClassifier(context)
+    private var previewJob: Job? = null
     private var lastTime = System.currentTimeMillis()
 
     override fun onGlideComplete(data: GlideTypingGesture.Detector.PointerData) {
-        updateSuggestionsAsync(MAX_SUGGESTION_COUNT, true) {
-            //glideTypingClassifier.clear()
+        previewJob?.cancel()
+        updateSuggestionsAsync(MAX_SUGGESTION_COUNT, commit = true) {
+            glideTypingClassifier.clear()
         }
     }
 
     override fun onGlideCancelled() {
-        //glideTypingClassifier.clear()
+        previewJob?.cancel()
+        scope.launch {
+            classifierMutex.withLock {
+                glideTypingClassifier.clear()
+            }
+        }
     }
 
     override fun onGlideAddPoint(point: GlideTypingGesture.Detector.Position) {
         val normalized = GlideTypingGesture.Detector.Position(point.x, point.y)
 
-        //this.glideTypingClassifier.addGesturePoint(normalized)
+        scope.launch {
+            classifierMutex.withLock {
+                glideTypingClassifier.addGesturePoint(normalized)
+            }
+        }
 
         val time = System.currentTimeMillis()
         if (prefs.glide.showPreview.get() && time - lastTime > prefs.glide.previewRefreshDelay.get()) {
-            updateSuggestionsAsync(1, false) {}
+            previewJob?.cancel()
+            previewJob = updateSuggestionsAsync(1, commit = false) {}
             lastTime = time
         }
     }
 
     /**
-     * Change the layout of the internal gesture classifier
+     * Updates the layout of the internal gesture classifier from a `keyboard3` [TouchLayer]
+     * and the current keyboard pixel dimensions.
      */
-//    fun setLayout(keys: List<TextKey>) {
-//        if (keys.isNotEmpty()) {
-//            glideTypingClassifier.setLayout(keys, subtypeManager.activeSubtype)
-//        }
-//    }
+    fun setLayout(
+        touchLayer: TouchLayer,
+        keyboardWidthPx: Float,
+        keyboardHeightPx: Float,
+        subtype: Subtype = subtypeManager.activeSubtype,
+    ) {
+        if (keyboardWidthPx <= 0f || keyboardHeightPx <= 0f || touchLayer.keys.isEmpty()) {
+            return
+        }
+        val glideKeys = buildList {
+            for (touchKey in touchLayer.keys) {
+                if (touchKey.attrs.gap || touchKey.attrs.layerId != null) continue
+                val outputStr = (touchKey.attrs.output as? K3String)?.value ?: continue
+                if (outputStr.length == 1) {
+                    val ch = outputStr[0].lowercaseChar()
+                    if (ch.isLetter()) {
+                        add(
+                            GlideKey(
+                                code = ch.code,
+                                centerX = touchKey.bounds.center.x * keyboardWidthPx,
+                                centerY = touchKey.bounds.center.y * keyboardHeightPx,
+                                width = touchKey.bounds.width * keyboardWidthPx,
+                                height = touchKey.bounds.height * keyboardHeightPx,
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        if (glideKeys.isNotEmpty()) {
+            scope.launch {
+                classifierMutex.withLock {
+                    glideTypingClassifier.setLayout(glideKeys, subtype)
+                }
+            }
+        }
+    }
 
     /**
      * Asks gesture classifier for suggestions and then passes that on to the smartbar.
@@ -85,34 +139,48 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
      * @param callback Called when this function completes. Takes a boolean, which indicates if suggestions
      * were successfully set.
      */
-    private fun updateSuggestionsAsync(maxSuggestionsToShow: Int, commit: Boolean, callback: (Boolean) -> Unit) {
-        return
-        /*
-        if (!glideTypingClassifier.ready) {
-            callback.invoke(false)
-            return
-        }
-
-        scope.launch(Dispatchers.Default) {
-            val suggestions =emptyList<CharSequence>() // glideTypingClassifier.getSuggestions(MAX_SUGGESTION_COUNT, true)
+    private fun updateSuggestionsAsync(
+        maxSuggestionsToShow: Int,
+        commit: Boolean,
+        callback: (Boolean) -> Unit,
+    ): Job {
+        return scope.launch(Dispatchers.Default) {
+            val suggestions = classifierMutex.withLock {
+                if (!glideTypingClassifier.ready) {
+                    // Try refreshing word data in case preload just finished
+                    glideTypingClassifier.setWordData(subtypeManager.activeSubtype)
+                }
+                if (!glideTypingClassifier.ready) {
+                    callback.invoke(false)
+                    return@launch
+                }
+                glideTypingClassifier.getSuggestions(MAX_SUGGESTION_COUNT, commit).also {
+                    callback.invoke(true)
+                }
+            }
 
             withContext(Dispatchers.Main) {
-                val suggestionList = buildList {
-                    suggestions.subList(
-                        1.coerceAtMost(min(commit.compareTo(false), suggestions.size)),
-                        maxSuggestionsToShow.coerceAtMost(suggestions.size)
-                    ).map { keyboardManager.fixCase(it) }.forEach {
-                        add(WordSuggestionCandidate(it, confidence = 1.0))
+                val startIndex = 1.coerceAtMost(min(commit.compareTo(false), suggestions.size))
+                val endIndex = maxSuggestionsToShow.coerceAtMost(suggestions.size)
+                val suggestionList = if (startIndex < endIndex) {
+                    suggestions.subList(startIndex, endIndex).map { word ->
+                        WordSuggestionCandidate(
+                            text = imeController.fixCase(word),
+                            confidence = 1.0,
+                        )
                     }
+                } else {
+                    emptyList()
                 }
 
-                nlpManager.suggestDirectly(suggestionList)
                 if (commit && suggestions.isNotEmpty()) {
-                    keyboardManager.commitGesture(suggestions.first())
+                    val topWord = suggestions.first()
+                    imeController.updateState {
+                        commitGesture(topWord)
+                    }
                 }
-                callback.invoke(true)
+                nlpManager.suggestDirectly(suggestionList)
             }
         }
-        */
     }
 }

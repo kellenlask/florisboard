@@ -62,8 +62,6 @@ import dev.patrickgold.florisboard.app.settings.gestures.GesturesScreen
 import dev.patrickgold.florisboard.app.settings.keyboard.FnKeyScreen
 import dev.patrickgold.florisboard.app.settings.keyboard.InputFeedbackScreen
 import dev.patrickgold.florisboard.app.settings.keyboard.KeyboardScreen
-import dev.patrickgold.florisboard.app.settings.localization.LanguagePackManagerScreen
-import dev.patrickgold.florisboard.app.settings.localization.LanguagePackManagerScreenAction
 import dev.patrickgold.florisboard.app.settings.localization.LocalizationScreen
 import dev.patrickgold.florisboard.app.settings.localization.SelectLocaleScreen
 import dev.patrickgold.florisboard.app.settings.localization.SubtypeEditorScreen
@@ -115,10 +113,6 @@ object Routes {
         @Serializable
         @Deeplink("settings/localization/select-locale")
         object SelectLocale
-
-        @Serializable
-        @Deeplink("settings/localization/language-pack-manage")
-        data class LanguagePackManager(val action: LanguagePackManagerScreenAction)
 
         @Serializable
         @Deeplink("settings/localization/subtype/add")
@@ -285,10 +279,6 @@ object Routes {
 
             composableWithDeepLink(Settings.Localization::class) { LocalizationScreen() }
             composableWithDeepLink(Settings.SelectLocale::class) { SelectLocaleScreen() }
-            composableWithDeepLink(Settings.LanguagePackManager::class) { navBackStack ->
-                val payload = navBackStack.toRoute<Settings.LanguagePackManager>()
-                LanguagePackManagerScreen(payload.action)
-            }
             composableWithDeepLink(Settings.SubtypeAdd::class) { SubtypeEditorScreen(null) }
             composableWithDeepLink(Settings.SubtypeEdit::class) { navBackStack ->
                 val payload = navBackStack.toRoute<Settings.SubtypeEdit>()

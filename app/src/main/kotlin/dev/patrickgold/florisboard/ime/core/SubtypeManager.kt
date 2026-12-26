@@ -56,10 +56,14 @@ class SubtypeManager(context: Context) {
     init {
         prefs.localization.subtypes.asFlow().collectLatestIn(scope) { listRaw ->
             flogDebug { listRaw }
-            val list = if (listRaw.isNotBlank()) {
-                SubtypeJsonConfig.decodeFromString<List<Subtype>>(listRaw)
+            val parsedList = if (listRaw.isNotBlank()) {
+                runCatching { SubtypeJsonConfig.decodeFromString<List<Subtype>>(listRaw) }.getOrDefault(emptyList())
             } else {
                 emptyList()
+            }
+            val list = parsedList.ifEmpty {
+                persistNewSubtypeList(Subtype.DEFAULT_SUBTYPES)
+                Subtype.DEFAULT_SUBTYPES
             }
             subtypes = list
             evaluateActiveSubtype(list)

@@ -16,10 +16,76 @@
 
 package dev.patrickgold.florisboard.app.settings.localization
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import dev.patrickgold.florisboard.R
+import dev.patrickgold.florisboard.app.LocalNavController
+import dev.patrickgold.florisboard.app.components.FlorisScreen
+import dev.patrickgold.florisboard.ime.core.Subtype
+import dev.patrickgold.florisboard.ime.keyboard3.extension.AVAILABLE_FOUNDATION_LAYOUTS
+import dev.patrickgold.florisboard.subtypeManager
+import dev.patrickgold.jetpref.material.ui.JetPrefListItem
+import org.florisboard.lib.compose.stringRes
 
 @Composable
-fun SubtypeEditorScreen(id: Long?) {} // TODO needs a full rewrite
+fun SubtypeEditorScreen(id: Long?) = FlorisScreen {
+    title = stringRes(
+        if (id == null) {
+            R.string.settings__localization__subtype_add_title
+        } else {
+            R.string.settings__localization__subtype_edit_title
+        }
+    )
+
+    val navController = LocalNavController.current
+    val context = LocalContext.current
+    val subtypeManager by context.subtypeManager()
+
+    content {
+        Column(modifier = Modifier.padding(8.dp)) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp),
+            ) {
+                Column(modifier = Modifier.padding(vertical = 8.dp)) {
+                    Text(
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 16.dp),
+                        text = stringRes(R.string.settings__localization__subtype_presets),
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    for (preset in Subtype.DEFAULT_SUBTYPES) {
+                        val layoutLabel = AVAILABLE_FOUNDATION_LAYOUTS[preset.layoutId] ?: preset.layoutId
+                        JetPrefListItem(
+                            modifier = Modifier.clickable {
+                                subtypeManager.addSubtype(preset)
+                                navController.popBackStack()
+                            },
+                            text = preset.primaryLocale.displayName(),
+                            secondaryText = layoutLabel,
+                            colors = ListItemDefaults.colors(
+                                containerColor = CardDefaults.cardColors().containerColor,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
 /*
 private val SelectComponentName = ExtensionComponentName("00", "00")
@@ -302,7 +368,6 @@ fun SubtypeEditorScreen(id: Long?) = FlorisScreen {
                 //  optionally use a string resource below
                 val nlpProviderMappings = mapOf(
                     LatinLanguageProvider.ProviderId to "Latin",
-                    HanShapeBasedLanguageProvider.ProviderId to "Chinese shape-based"
                 )
 
                 val nlpProviderMappingIds = remember(nlpProviderMappings) {

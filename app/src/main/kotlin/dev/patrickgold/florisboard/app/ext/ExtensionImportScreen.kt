@@ -103,11 +103,6 @@ enum class ExtensionImportScreenType(
         id = "ext-theme",
         titleResId = R.string.ext__import__ext_theme,
         acceptManifest = { it is ThemeExtension.Manifest },
-    ),
-    EXT_LANGUAGEPACK(
-        id = "ext-languagepack",
-        titleResId = R.string.ext__import__ext_languagepack,
-        acceptManifest = { false }, // TODO
     );
 }
 

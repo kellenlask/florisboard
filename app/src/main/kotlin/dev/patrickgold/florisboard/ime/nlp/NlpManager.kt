@@ -63,7 +63,6 @@ class NlpManager(context: Context) {
     private val providers = guardedByLock {
         mapOf(
             LatinLanguageProvider.ProviderId to ProviderInstanceWrapper(LatinLanguageProvider(context)),
-            //HanShapeBasedLanguageProvider.ProviderId to ProviderInstanceWrapper(HanShapeBasedLanguageProvider(context)),
         )
     }
     // lock unnecessary because values constant
@@ -90,6 +89,9 @@ class NlpManager(context: Context) {
             assembleCandidates()
         }
         prefs.suggestion.enabled.asFlow().collectLatestIn(scope) {
+            assembleCandidates()
+        }
+        prefs.glide.enabled.asFlow().collectLatestIn(scope) {
             assembleCandidates()
         }
         prefs.clipboard.suggestionEnabled.asFlow().collectLatestIn(scope) {
@@ -188,6 +190,7 @@ class NlpManager(context: Context) {
 
     fun isSuggestionOn(): Boolean =
         prefs.suggestion.enabled.get()
+            || prefs.glide.enabled.get()
             || prefs.emoji.suggestionEnabled.get()
             || providerForcesSuggestionOn(subtypeManager.activeSubtype)
 

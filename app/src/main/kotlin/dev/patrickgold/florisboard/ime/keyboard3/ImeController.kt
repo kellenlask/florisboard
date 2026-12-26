@@ -22,12 +22,14 @@ import android.text.TextUtils
 import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
 import androidx.compose.runtime.staticCompositionLocalOf
+import dev.patrickgold.florisboard.FlorisApplication
 import dev.patrickgold.florisboard.FlorisImeService
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.ImeUiMode
 import dev.patrickgold.florisboard.ime.clipboard.ClipboardManager
 import dev.patrickgold.florisboard.ime.clipboard.provider.ClipboardItem
 import dev.patrickgold.florisboard.ime.clipboard.provider.ItemType
+import dev.patrickgold.florisboard.ime.core.SubtypeManager
 import dev.patrickgold.florisboard.ime.editor.FlorisEditorInfo
 import dev.patrickgold.florisboard.ime.editor.ImeOptions
 import dev.patrickgold.florisboard.ime.editor.InputAttributes
@@ -83,6 +85,7 @@ val LocalImeController = staticCompositionLocalOf<ImeController> {
 class ImeController(
     storageController: StorageController,
     val clipboardManager: ClipboardManager, // TODO ClipboardController
+    val subtypeManager: SubtypeManager,
     initialState: ImeState = ImeState(),
     val touchModelCache: TouchModelCache = TouchModelCache(),
 ) : K3InputMethod<ImeState, ImeEditor, ImeController.UpdateImeStateScope>(
@@ -93,6 +96,14 @@ class ImeController(
     private val breakIterators = BreakIterators()
     private val expectedContentQueue = ExpectedContentQueue()
     private var emitInterceptor = AtomicReference<EmitInterceptor?>(null)
+    private var lastGestureCommitLength: Int = 0
+    private var lastGestureHadLeadingSpace: Boolean = false
+    private val nlpManagerOrNull
+        get() = try {
+            FlorisApplication.getHack().nlpManager.value
+        } catch (_: Throwable) {
+            null
+        }
 
     val activeTouchModelOptions = combine<Any, TouchModelOptions>(
         prefs.keyboard.numberRow.asFlow(),
@@ -134,9 +145,13 @@ class ImeController(
             }
         }
 
-        // TODO proper stateful compilation
-        scope.launch {
-            loadFoundationKeyboard(this@ImeController, storageController.activeStorage.value)
+        combine(
+            storageController.activeStorage,
+            subtypeManager.activeSubtypeFlow,
+        ) { storage, subtype ->
+            storage to subtype
+        }.collectIn(scope) { (storage, subtype) ->
+            loadFoundationKeyboard(this@ImeController, storage, subtype.layoutId)
         }
     }
 
@@ -180,6 +195,32 @@ class ImeController(
     }
 
     fun snapshotState(): ImeState = activeState.value
+
+    /**
+     * Adjusts the capitalization of [word] according to the current [InputShiftState] and active subtype locale.
+     */
+    fun fixCase(word: CharSequence, shiftState: InputShiftState = snapshotState().flags.inputShiftState): String {
+        val raw = word.toString()
+        if (raw.isEmpty()) return raw
+        val locale = subtypeManager.activeSubtype.primaryLocale.base
+        return when (shiftState) {
+            InputShiftState.CAPS_LOCK -> raw.uppercase(locale)
+            InputShiftState.SHIFTED_MANUAL, InputShiftState.SHIFTED_AUTOMATIC -> {
+                raw.replaceFirstChar { if (it.isLowerCase()) it.titlecase(locale) else it.toString() }
+            }
+            InputShiftState.UNSHIFTED -> raw
+        }
+    }
+
+    private fun shouldInsertLeadingSpace(textBefore: String, word: String): Boolean {
+        if (textBefore.isEmpty() || word.isEmpty()) return false
+        val lastChar = textBefore.last()
+        val firstChar = word.first()
+        if (!firstChar.isLetterOrDigit()) return false
+        // Do not insert space after whitespace, opening brackets/quotes, or apostrophes (e.g. French l', c', d', j')
+        if (lastChar.isWhitespace() || lastChar in "'’([{«“\"¿¡-/") return false
+        return lastChar.isLetterOrDigit() || lastChar in ".,!?;:)»”]"
+    }
 
     // TODO evaluate if we can move to a clean coroutine-based approach in FlorisBoard
     //  for now this helper can be used to update the state from non-suspending contexts
@@ -295,6 +336,9 @@ class ImeController(
             )
             resetContent(initialSelection, initialSurrounding)
             expectedContentQueue.clear()
+            lastGestureCommitLength = 0
+            lastGestureHadLeadingSpace = false
+            refreshNlpSuggestions()
         }
 
         fun handleUpdateSelection(newSelection: K3TextRange) {
@@ -303,8 +347,11 @@ class ImeController(
                 flogDebug { "DEDUPLICATED!!1" }
                 return
             }
+            lastGestureCommitLength = 0
+            lastGestureHadLeadingSpace = false
             resetContent(newSelection, state.editor.getSurroundingText(50, 10))
             expectedContentQueue.push(state.content)
+            refreshNlpSuggestions()
         }
 
         override fun emit(value: K3StringOrDescriptor) {
@@ -317,9 +364,12 @@ class ImeController(
         }
 
         override fun emitText(value: K3String) {
+            lastGestureCommitLength = 0
+            lastGestureHadLeadingSpace = false
             super.emitText(value)
             expectedContentQueue.push(state.content)
             reevaluateInputShiftState()
+            refreshNlpSuggestions()
         }
 
         override fun emitDescriptor(descriptor: K3Descriptor) {
@@ -402,8 +452,8 @@ class ImeController(
                 ImeActions.SwitchToPrevInputMethod -> FlorisImeService.switchToPrevInputMethod()
                 ImeActions.SwitchToNextInputMethod -> FlorisImeService.switchToNextInputMethod()
                 ImeActions.ShowSubtypePicker -> {} // TODO
-                ImeActions.SwitchToPrevSubtype -> {} // TODO
-                ImeActions.SwitchToNextSubtype -> {} // TODO
+                ImeActions.SwitchToPrevSubtype -> subtypeManager.switchToPrevSubtype()
+                ImeActions.SwitchToNextSubtype -> subtypeManager.switchToNextSubtype()
                 ImeActions.ToggleActionsEditor -> {
                     state = state.copy(
                         flags = state.flags
@@ -428,11 +478,29 @@ class ImeController(
         }
 
         override fun emitBackspace() {
+            if (lastGestureCommitLength > 0 &&
+                prefs.glide.immediateBackspaceDeletesWord.get() &&
+                state.content.selection.isCollapsed() &&
+                !state.editor.info.isRawInputEditor
+            ) {
+                val deleteCount = lastGestureCommitLength
+                lastGestureCommitLength = 0
+                lastGestureHadLeadingSpace = false
+                replaceCharactersBeforeCursor(deleteCount, "")
+                nlpManagerOrNull?.clearSuggestions()
+                return
+            }
+            lastGestureCommitLength = 0
+            lastGestureHadLeadingSpace = false
             super.emitBackspace()
             expectedContentQueue.push(state.content)
+            reevaluateInputShiftState()
+            refreshNlpSuggestions()
         }
 
         override fun emitEnter() {
+            lastGestureCommitLength = 0
+            lastGestureHadLeadingSpace = false
             val info = state.editor.info
             val isShiftPressed = false // TODO inputEventDispatcher.isPressed(KeyCode.SHIFT)
             if (info.imeOptions.flagNoEnterAction || info.inputAttributes.flagTextMultiLine && isShiftPressed) {
@@ -465,6 +533,8 @@ class ImeController(
         }
 
         fun emitForwardDelete() {
+            lastGestureCommitLength = 0
+            lastGestureHadLeadingSpace = false
             // TODO request additional text if too low on context length
             if (state.content.selection.isNotCollapsed()) {
                 emitBackspace()
@@ -488,9 +558,9 @@ class ImeController(
         }
 
         fun emitCandidate(candidate: SuggestionCandidate) {
-//            scope.launch {
-//                candidate.sourceProvider?.notifySuggestionAccepted(subtypeManager.activeSubtype, candidate)
-//            }
+            scope.launch {
+                candidate.sourceProvider?.notifySuggestionAccepted(subtypeManager.activeSubtype, candidate)
+            }
             when (candidate) {
                 is ClipboardSuggestionCandidate -> emitClipboardItem(candidate.clipboardItem)
                 else -> emitCompletion(candidate)
@@ -520,26 +590,96 @@ class ImeController(
             }
         }
 
+        /**
+         * Commits a word produced by Glide Typing, applying the current shift/caps state
+         * and prepending a space if preceded by a word character or closing punctuation.
+         */
+        fun commitGesture(word: CharSequence): Boolean {
+            val rawWord = word.toString()
+            if (rawWord.isEmpty() || state.editor.info.isRawInputEditor) return false
+            val casedWord = fixCase(rawWord, state.flags.inputShiftState)
+            val textBefore = state.content.surroundingText.textBefore
+            val needsLeadingSpace = state.content.selection.isCollapsed() &&
+                shouldInsertLeadingSpace(textBefore, casedWord)
+            val textToEmit = if (needsLeadingSpace) " $casedWord" else casedWord
+
+            super.emitText(textToEmit.asK3String())
+            expectedContentQueue.push(state.content)
+            lastGestureCommitLength = textToEmit.length
+            lastGestureHadLeadingSpace = needsLeadingSpace
+            reevaluateInputShiftState()
+            return true
+        }
+
         fun emitCompletion(candidate: SuggestionCandidate): Boolean {
             val text = candidate.text.toString()
             if (text.isEmpty() || state.editor.info.isRawInputEditor) return false
-//            val content = activeContent
-//            return if (content.composing.isValid) {
-//                phantomSpace.setActive(showComposingRegion = false, candidate = candidate)
-//                super.finalizeComposingText(text)
-//            } else {
-//                val isPhantomSpaceActive = phantomSpace.determine(text)
-//                phantomSpace.setActive(showComposingRegion = false, candidate = candidate)
-//                return if (isPhantomSpaceActive) {
-//                    super.commitText("$SPACE$text")
-//                } else {
-//                    super.commitText(text)
-//                }.also {
-//                    // handled in finalizeComposingText if content.composing.isValid
-//                    updateLastCommitPosition()
-//                }
-//            }
-            return false
+
+            if (lastGestureCommitLength > 0 && state.content.selection.isCollapsed()) {
+                val replacement = if (lastGestureHadLeadingSpace) " $text" else text
+                val countToReplace = lastGestureCommitLength
+                replaceCharactersBeforeCursor(countToReplace, replacement)
+                lastGestureCommitLength = replacement.length
+                nlpManagerOrNull?.clearSuggestions()
+                return true
+            }
+
+            val composition = state.content.composition
+            if (composition != null && composition.isNotCollapsed() && state.content.selection.isCollapsed()) {
+                val countToReplace = (state.content.selection.min - composition.min).coerceAtLeast(0)
+                if (countToReplace > 0) {
+                    replaceCharactersBeforeCursor(countToReplace, text)
+                    lastGestureCommitLength = 0
+                    lastGestureHadLeadingSpace = false
+                    nlpManagerOrNull?.clearSuggestions()
+                    return true
+                }
+            }
+
+            val textBefore = state.content.surroundingText.textBefore
+            val needsLeadingSpace = state.content.selection.isCollapsed() &&
+                shouldInsertLeadingSpace(textBefore, text)
+            val textToEmit = if (needsLeadingSpace) " $text" else text
+            super.emitText(textToEmit.asK3String())
+            expectedContentQueue.push(state.content)
+            lastGestureCommitLength = 0
+            lastGestureHadLeadingSpace = false
+            reevaluateInputShiftState()
+            nlpManagerOrNull?.clearSuggestions()
+            return true
+        }
+
+        private fun replaceCharactersBeforeCursor(count: Int, replacement: String) {
+            val cursor = state.content.selection.min
+            val actualCount = count.coerceIn(0, cursor)
+            val replaceStart = cursor - actualCount
+            val newCursor = replaceStart + replacement.length
+            val newSelection = K3TextRange(newCursor, newCursor)
+            val oldBefore = state.content.surroundingText.textBefore
+            val dropCount = actualCount.coerceAtMost(oldBefore.length)
+            val newBefore = oldBefore.dropLast(dropCount) + replacement
+            val newSurrounding = state.content.surroundingText.copy(
+                textBefore = newBefore,
+                textSelected = "",
+            )
+            val newComposition = evaluateCompositionOf(state.model, newSelection, newSurrounding)
+            state.editor.replaceText(
+                range = replaceStart until cursor,
+                text = replacement,
+                newSelection = newSelection,
+                newComposition = newComposition,
+            )
+            resetContent(newSelection, newSurrounding)
+            expectedContentQueue.push(state.content)
+        }
+
+        private fun refreshNlpSuggestions() {
+            val nlp = nlpManagerOrNull ?: return
+            if (!state.flags.isComposingEnabled && !nlp.isSuggestionOn()) {
+                nlp.clearSuggestions()
+                return
+            }
+            nlp.suggest(subtypeManager.activeSubtype, state.content)
         }
 
         override fun switchTouchLayer(newTouchLayerId: K3LayerId) {

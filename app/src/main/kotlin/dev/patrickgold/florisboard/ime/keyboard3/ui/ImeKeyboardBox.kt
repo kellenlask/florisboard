@@ -25,29 +25,35 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastRoundToInt
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
+import dev.patrickgold.florisboard.glideTypingManager
 import dev.patrickgold.florisboard.ime.core.DisplayLanguageNamesIn
 import dev.patrickgold.florisboard.ime.keyboard.FlorisImeSizing
 import dev.patrickgold.florisboard.ime.keyboard.SpaceBarMode
 import dev.patrickgold.florisboard.ime.keyboard3.ImeIcons
 import dev.patrickgold.florisboard.ime.keyboard3.ImeLayerIds
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
+import dev.patrickgold.florisboard.ime.keyboard3.interaction.GlidePoint
 import dev.patrickgold.florisboard.ime.keyboard3.interaction.LongPress
 import dev.patrickgold.florisboard.ime.keyboard3.interaction.rememberPointerTracker
 import dev.patrickgold.florisboard.ime.keyboard3.interaction.trackPointerInput
@@ -60,13 +66,16 @@ import dev.patrickgold.florisboard.ime.theme.ImeUiAttrs
 import dev.patrickgold.florisboard.ime.theme.putAttr
 import dev.patrickgold.florisboard.ime.window.LocalWindowController
 import dev.patrickgold.florisboard.lib.FlorisLocale
+import dev.patrickgold.florisboard.subtypeManager
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.florisboard.lib.compose.toMm
 import org.florisboard.lib.snygg.SnyggQueryAttributes
 import org.florisboard.lib.snygg.SnyggSelector
 import org.florisboard.lib.snygg.ui.SnyggBox
+import org.florisboard.lib.snygg.ui.rememberSnyggThemeQuery
 import org.k3lp.lib.text.K3String
 import org.k3lp.lib.text.K3StringOrDescriptor
 import org.k3lp.lib.text.asK3String
@@ -76,11 +85,20 @@ fun ImeKeyboardBox(
     modifier: Modifier = Modifier,
 ) {
     val prefs by FlorisPreferenceStore
+    val context = LocalContext.current
     val density = LocalDensity.current
     val imeController = LocalImeController.current
     val windowController = LocalWindowController.current
+    val glideTypingManager by context.glideTypingManager()
+    val subtypeManager by context.subtypeManager()
 
     val imeState by imeController.activeState.collectAsState()
+    val activeSubtype by subtypeManager.activeSubtypeFlow.collectAsState()
+    val glideEnabled by prefs.glide.enabled.collectAsState()
+    val glideShowTrail by prefs.glide.showTrail.collectAsState()
+    val glideTrailDurationMs by prefs.glide.trailDuration.collectAsState()
+    val glideTrailStyle = rememberSnyggThemeQuery(FlorisImeUi.GlideTrail.elementName)
+    val glideTrailColor = glideTrailStyle.foreground(default = Color(0xFF4CAF50))
     val model by remember { derivedStateOf { imeState.model } }
     val touchLayerId by remember { derivedStateOf { imeState.touchLayerId } }
     val inputShiftState by remember { derivedStateOf { imeState.flags.inputShiftState } }
@@ -151,10 +169,49 @@ fun ImeKeyboardBox(
         val pointerTracker = rememberPointerTracker(activeTouchKeyboard)
         val trackedOutputPointer by pointerTracker.trackedOutputPointer.collectAsState()
         val trackedPeekPointer by pointerTracker.trackedPeekPointer.collectAsState()
+        val trackedGlidePointer by pointerTracker.trackedGlidePointer.collectAsState()
+        val fadingGlidePoints by pointerTracker.fadingGlidePoints.collectAsState()
         val trackedMultiTapSeq by pointerTracker.trackedMultiTapSeq.collectAsState()
 
         val keyboardRowHeightDp = FlorisImeSizing.keyboardRowBaseHeight
+        val keyboardWidthPx = constraints.maxWidth.toFloat()
+        val keyboardHeightPx = with(density) {
+            (keyboardRowHeightDp * activeTouchKeyboard.rowCount).toPx()
+        }
         val peekLineWidthPx = with(density) { 8.dp.toPx() }
+        val maxGlideTrailStrokeWidthPx = with(density) { 12.dp.toPx() }
+
+        val baseTouchLayer = remember(activeTouchKeyboard) {
+            activeTouchKeyboard.layers[ImeLayerIds.Base] ?: TouchLayer.Empty
+        }
+        LaunchedEffect(baseTouchLayer, keyboardWidthPx, keyboardHeightPx, activeSubtype, glideEnabled) {
+            if (glideEnabled && baseTouchLayer.keys.isNotEmpty() && keyboardWidthPx > 0f && keyboardHeightPx > 0f) {
+                glideTypingManager.setLayout(
+                    touchLayer = baseTouchLayer,
+                    keyboardWidthPx = keyboardWidthPx,
+                    keyboardHeightPx = keyboardHeightPx,
+                    subtype = activeSubtype,
+                )
+            }
+        }
+
+        var trailFrameTimeMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+        val hasActiveOrFadingTrail = glideEnabled && glideShowTrail &&
+            (trackedGlidePointer != null || fadingGlidePoints.isNotEmpty())
+        LaunchedEffect(hasActiveOrFadingTrail, trackedGlidePointer, fadingGlidePoints, glideTrailDurationMs) {
+            if (!hasActiveOrFadingTrail) return@LaunchedEffect
+            val durationMs = glideTrailDurationMs.coerceAtLeast(16).toLong()
+            while (isActive) {
+                withFrameMillis {
+                    trailFrameTimeMs = System.currentTimeMillis()
+                }
+                val activePts = trackedGlidePointer?.points ?: fadingGlidePoints
+                val newestTimestamp = activePts.lastOrNull()?.timestampMs ?: 0L
+                if (trackedGlidePointer == null && (trailFrameTimeMs - newestTimestamp) > durationMs) {
+                    break
+                }
+            }
+        }
 
         Box(
             modifier = modifier
@@ -180,6 +237,18 @@ fun ImeKeyboardBox(
                                 end = peekLine.end,
                                 strokeWidth = peekLineWidthPx,
                                 cap = StrokeCap.Round,
+                            )
+                        }
+                    }
+                    if (glideEnabled && glideShowTrail) {
+                        val trailPoints = trackedGlidePointer?.points ?: fadingGlidePoints
+                        if (trailPoints.size >= 2) {
+                            drawSmoothGlideTrail(
+                                points = trailPoints,
+                                nowMs = trailFrameTimeMs,
+                                durationMs = glideTrailDurationMs.coerceAtLeast(16),
+                                maxStrokeWidthPx = maxGlideTrailStrokeWidthPx,
+                                baseColor = glideTrailColor,
                             )
                         }
                     }
@@ -319,4 +388,31 @@ private fun ImeKeyboardKeyBox(
         longPressSimpleDisplayOverride = multiTapKeys.getOrNull(multiTapIndex)?.display,
         attributes = attributes,
     )
+}
+
+private fun ContentDrawScope.drawSmoothGlideTrail(
+    points: List<GlidePoint>,
+    nowMs: Long,
+    durationMs: Int,
+    maxStrokeWidthPx: Float,
+    baseColor: Color,
+) {
+    if (points.size < 2 || durationMs <= 0) return
+    val durationFloat = durationMs.toFloat()
+    for (i in 1 until points.size) {
+        val prev = points[i - 1]
+        val curr = points[i]
+        val ageMs = (nowMs - curr.timestampMs).coerceAtLeast(0L)
+        if (ageMs >= durationMs) continue
+        val progress = 1f - (ageMs.toFloat() / durationFloat).coerceIn(0f, 1f)
+        val strokeWidth = (maxStrokeWidthPx * progress).coerceAtLeast(1f)
+        val segColor = baseColor.copy(alpha = (baseColor.alpha * progress).coerceIn(0f, 1f))
+        drawLine(
+            color = segColor,
+            start = prev.position,
+            end = curr.position,
+            strokeWidth = strokeWidth,
+            cap = StrokeCap.Round,
+        )
+    }
 }

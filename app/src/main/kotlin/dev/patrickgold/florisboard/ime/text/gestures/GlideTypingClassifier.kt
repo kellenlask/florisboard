@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 The FlorisBoard Contributors
+ * Copyright (C) 2025-2026 The FlorisBoard Contributors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,18 @@ package dev.patrickgold.florisboard.ime.text.gestures
 import dev.patrickgold.florisboard.ime.core.Subtype
 
 /**
+ * Lightweight, engine-agnostic representation of a key's geometry and base character code
+ * for gesture classification on the `keyboard3` (`TouchKeyboard`) engine.
+ */
+data class GlideKey(
+    val code: Int,
+    val centerX: Float,
+    val centerY: Float,
+    val width: Float,
+    val height: Float,
+)
+
+/**
  * Inherit this to be able to handle gesture typing. Takes in raw pointer data, and
  * spits out what it thinks the gesture is.
  */
@@ -33,7 +45,7 @@ interface GlideTypingClassifier {
     /**
      * Change the layout of the gesture classifier.
      */
-    //fun setLayout(keyViews: List<TextKey>, subtype: Subtype)
+    fun setLayout(keys: List<GlideKey>, subtype: Subtype)
 
     /**
      * Change the word data of the gesture classifier.

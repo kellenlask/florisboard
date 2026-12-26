@@ -1,0 +1,171 @@
+/*
+ * Copyright (C) 2026 The FlorisBoard Contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package dev.patrickgold.florisboard.ime.text.gestures
+
+import dev.patrickgold.florisboard.ime.core.Subtype
+import io.kotest.core.spec.style.FunSpec
+import io.kotest.matchers.collections.shouldContain
+import io.kotest.matchers.shouldBe
+
+class StatisticalGlideTypingClassifierTest : FunSpec({
+    val keyboardWidth = 1080f
+    val keyboardHeight = 660f
+    val keyHeight = keyboardHeight / 4f
+
+    fun buildLayout(rows: List<String>): List<GlideKey> {
+        val keys = ArrayList<GlideKey>()
+        val keyWidth = keyboardWidth / 10f
+        for ((rowIndex, rowStr) in rows.withIndex()) {
+            val rowOffsetX = (keyboardWidth - rowStr.length * keyWidth) / 2f
+            val centerY = rowIndex * keyHeight + keyHeight / 2f
+            for ((colIndex, ch) in rowStr.withIndex()) {
+                val centerX = rowOffsetX + colIndex * keyWidth + keyWidth / 2f
+                keys.add(
+                    GlideKey(
+                        code = ch.code,
+                        centerX = centerX,
+                        centerY = centerY,
+                        width = keyWidth,
+                        height = keyHeight,
+                    )
+                )
+            }
+        }
+        return keys
+    }
+
+    fun simulateSwipe(
+        classifier: StatisticalGlideTypingClassifier,
+        layout: List<GlideKey>,
+        keySequence: String,
+        stepsPerSegment: Int = 12,
+    ): List<String> {
+        classifier.clear()
+        val keyMap = layout.associateBy { it.code.toChar() }
+        val waypoints = keySequence.mapNotNull { keyMap[it] }
+        for (i in 0 until waypoints.size - 1) {
+            val from = waypoints[i]
+            val to = waypoints[i + 1]
+            for (step in 0 until stepsPerSegment) {
+                val t = step.toFloat() / stepsPerSegment
+                val x = from.centerX + (to.centerX - from.centerX) * t
+                val y = from.centerY + (to.centerY - from.centerY) * t
+                classifier.addGesturePoint(GlideTypingGesture.Detector.Position(x, y))
+            }
+        }
+        waypoints.lastOrNull()?.let { last ->
+            classifier.addGesturePoint(GlideTypingGesture.Detector.Position(last.centerX, last.centerY))
+        }
+        return classifier.getSuggestions(8, true)
+    }
+
+    val qwertyLayout = buildLayout(
+        listOf(
+            "qwertyuiop",
+            "asdfghjkl",
+            "zxcvbnm",
+        )
+    )
+
+    val spanishLayout = buildLayout(
+        listOf(
+            "qwertyuiop",
+            "asdfghjklñ",
+            "zxcvbnm",
+        )
+    )
+
+    val azertyLayout = buildLayout(
+        listOf(
+            "azertyuiop",
+            "qsdfghjklm",
+            "wxcvbn",
+        )
+    )
+
+    test("English QWERTY classifies standard words, contractions, and double-letter words without duplicates") {
+        val enWords = mapOf(
+            "hello" to 240,
+            "help" to 248,
+            "world" to 251,
+            "don't" to 253,
+            "pool" to 227,
+            "poll" to 220,
+        )
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { enWords.keys.toList() },
+            frequencyProvider = { _, w -> (enWords[w] ?: 1) / 255.0 },
+        )
+        classifier.setLayout(qwertyLayout, Subtype.DEFAULT_ENGLISH)
+
+        val helloCandidates = simulateSwipe(classifier, qwertyLayout, "helo")
+        helloCandidates.first() shouldBe "hello"
+        helloCandidates.distinct().size shouldBe helloCandidates.size
+
+        val dontCandidates = simulateSwipe(classifier, qwertyLayout, "dont")
+        dontCandidates.first() shouldBe "don't"
+
+        val worldCandidates = simulateSwipe(classifier, qwertyLayout, "world")
+        worldCandidates.first() shouldBe "world"
+    }
+
+    test("Spanish QWERTY classifies words with ñ and acute vowel accents") {
+        val esWords = mapOf(
+            "mañana" to 211,
+            "niño" to 200,
+            "español" to 172,
+            "corazón" to 201,
+            "también" to 217,
+            "hola" to 219,
+            "gracias" to 222,
+        )
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { esWords.keys.toList() },
+            frequencyProvider = { _, w -> (esWords[w] ?: 1) / 255.0 },
+        )
+        classifier.setLayout(spanishLayout, Subtype.DEFAULT_SPANISH)
+
+        simulateSwipe(classifier, spanishLayout, "mañana").first() shouldBe "mañana"
+        simulateSwipe(classifier, spanishLayout, "niño").first() shouldBe "niño"
+        simulateSwipe(classifier, spanishLayout, "corazon").first() shouldBe "corazón"
+        simulateSwipe(classifier, spanishLayout, "tambien").first() shouldBe "también"
+    }
+
+    test("French AZERTY classifies words with diacritics, ligatures (œ/æ), and contractions") {
+        val frWords = mapOf(
+            "français" to 183,
+            "cœur" to 196,
+            "œuvre" to 174,
+            "être" to 228,
+            "déjà" to 214,
+            "bonjour" to 210,
+            "aujourd'hui" to 207,
+        )
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { frWords.keys.toList() },
+            frequencyProvider = { _, w -> (frWords[w] ?: 1) / 255.0 },
+        )
+        classifier.setLayout(azertyLayout, Subtype.DEFAULT_FRENCH)
+
+        simulateSwipe(classifier, azertyLayout, "francais").first() shouldBe "français"
+        simulateSwipe(classifier, azertyLayout, "coeur").first() shouldBe "cœur"
+        simulateSwipe(classifier, azertyLayout, "oeuvre").first() shouldBe "œuvre"
+        simulateSwipe(classifier, azertyLayout, "etre") shouldContain "être"
+        simulateSwipe(classifier, azertyLayout, "deja").first() shouldBe "déjà"
+        simulateSwipe(classifier, azertyLayout, "aujourdhui").first() shouldBe "aujourd'hui"
+    }
+})

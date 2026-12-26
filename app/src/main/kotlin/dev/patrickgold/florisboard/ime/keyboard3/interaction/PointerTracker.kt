@@ -19,6 +19,7 @@ package dev.patrickgold.florisboard.ime.keyboard3.interaction
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -28,6 +29,7 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -37,11 +39,16 @@ import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastFold
 import androidx.compose.ui.util.fastForEach
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
+import dev.patrickgold.florisboard.glideTypingManager
 import dev.patrickgold.florisboard.ime.keyboard3.ImeController
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
+import dev.patrickgold.florisboard.ime.keyboard3.isTextLayer
 import dev.patrickgold.florisboard.ime.keyboard3.touch.InputShiftState
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchKey
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchKeyboard
+import dev.patrickgold.florisboard.ime.text.gestures.GlideTypingGesture
+import dev.patrickgold.florisboard.ime.text.gestures.GlideTypingManager
+import dev.patrickgold.florisboard.ime.text.key.KeyVariation
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -58,10 +65,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.k3lp.lib.text.K3String
 import org.k3lp.model.K3Model
 import org.k3lp.model.layer.K3LayerId
 import kotlin.math.pow
 import kotlin.time.Duration
+
+data class GlidePoint(
+    val position: Offset,
+    val timestampMs: Long,
+)
 
 sealed interface TrackedPointer {
     val id: PointerId
@@ -86,6 +99,13 @@ sealed interface TrackedPointer {
         override val downKey: TouchKey,
         val longPress: LongPress,
         val repeatJob: Job?,
+    ) : TrackedPointer
+
+    data class Glide(
+        override val id: PointerId,
+        override val down: PointerInputChange,
+        override val downKey: TouchKey,
+        val points: List<GlidePoint>,
     ) : TrackedPointer
 }
 
@@ -112,9 +132,18 @@ class PointerTracker(
     val touchKeyboard: TouchKeyboard,
     val imeController: ImeController,
     val interactionController: InteractionController,
+    val glideTypingManager: GlideTypingManager,
+    val glideEnabled: Boolean,
     val showSimplePopups: Boolean,
     val peekDistanceSqMin: Float,
 ) {
+    companion object {
+        private const val GLIDE_MAX_DETECT_TIME_MS = 500L
+        private const val GLIDE_MIN_VELOCITY_PX_PER_MS = 0.08f
+        private const val GLIDE_KEY_WIDTH_FACTOR = 0.85f
+        private const val MAX_TRAIL_POINTS = 256
+    }
+
     private val mutationGuard = Mutex()
 
     val trackedPeekPointer: StateFlow<TrackedPointer.Peek?>
@@ -123,19 +152,38 @@ class PointerTracker(
     val trackedOutputPointer: StateFlow<TrackedPointer.Output?>
         field = MutableStateFlow(null)
 
+    val trackedGlidePointer: StateFlow<TrackedPointer.Glide?>
+        field = MutableStateFlow(null)
+
+    val fadingGlidePoints: StateFlow<List<GlidePoint>>
+        field = MutableStateFlow(emptyList())
+
     val trackedMultiTapSeq: StateFlow<TrackedMultiTapSeq?>
         field = MutableStateFlow(null)
 
+    private val pendingGlidePoints = ArrayList<GlidePoint>(32)
     private var lastUpKeyState: LastUpKey? = null
 
     suspend fun mutateLocked(action: suspend PointerTracker.() -> Unit) {
         mutationGuard.withLock { action() }
     }
 
+    private fun isGlideAllowedForDownKey(downLayerId: K3LayerId, downKey: TouchKey): Boolean {
+        if (!glideEnabled || !downLayerId.isTextLayer()) return false
+        val state = imeController.snapshotState()
+        if (state.editor.info.isRawInputEditor || state.flags.keyVariation == KeyVariation.PASSWORD) return false
+        if (downKey.attrs.gap || downKey.attrs.layerId != null) return false
+        val outputStr = (downKey.attrs.output as? K3String)?.value ?: return false
+        return outputStr.length == 1 && outputStr[0].isLetter()
+    }
+
     context(scope: CoroutineScope)
     suspend fun handleDown(down: PointerInputChange, size: IntSize) {
         val lastUpKey = lastUpKeyState
 
+        trackedGlidePointer.value?.let {
+            cancelGlide()
+        }
         trackedPeekPointer.value?.let { trackedPointer ->
             if (trackedPointer.peekKey != null) {
                 handleUp(down.copy(id = trackedPointer.id), size)
@@ -144,6 +192,7 @@ class PointerTracker(
         trackedOutputPointer.value?.let { trackedPointer ->
             handleUp(down.copy(id = trackedPointer.id), size)
         }
+        pendingGlidePoints.clear()
 
         val downLayerId = imeController.snapshotState().touchLayerId
         val downKey = touchKeyboard.findKey(downLayerId, down.position.normalized(size)) ?: return
@@ -184,6 +233,9 @@ class PointerTracker(
             )
             interactionController.performFeedback(InteractionKind.KeyPress)
         } else {
+            if (isGlideAllowedForDownKey(downLayerId, downKey)) {
+                pendingGlidePoints.add(GlidePoint(down.position, System.currentTimeMillis()))
+            }
             trackedOutputPointer.value = TrackedPointer.Output(
                 id = down.id,
                 down = down,
@@ -270,7 +322,32 @@ class PointerTracker(
         }
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     suspend fun handleMove(move: PointerInputChange, size: IntSize) {
+        val nowMs = System.currentTimeMillis()
+
+        trackedGlidePointer.value?.takeIf { it.id == move.id }?.let { trackedGlide ->
+            val updatedPoints = ArrayList<GlidePoint>(trackedGlide.points.size + move.historical.size + 1)
+            updatedPoints.addAll(trackedGlide.points)
+            move.historical.fastForEach { hist ->
+                updatedPoints.add(GlidePoint(hist.position, nowMs))
+                glideTypingManager.onGlideAddPoint(
+                    GlideTypingGesture.Detector.Position(hist.position.x, hist.position.y)
+                )
+            }
+            updatedPoints.add(GlidePoint(move.position, nowMs))
+            glideTypingManager.onGlideAddPoint(
+                GlideTypingGesture.Detector.Position(move.position.x, move.position.y)
+            )
+            val trimmed = if (updatedPoints.size > MAX_TRAIL_POINTS) {
+                updatedPoints.subList(updatedPoints.size - MAX_TRAIL_POINTS, updatedPoints.size).toList()
+            } else {
+                updatedPoints
+            }
+            trackedGlidePointer.value = trackedGlide.copy(points = trimmed)
+            return
+        }
+
         trackedPeekPointer.value?.takeIf { it.id == move.id }?.let { trackedPointer ->
             val distanceSq = (move.position - trackedPointer.down.position).getDistanceSquared()
             if (trackedPointer.peekLine != null || distanceSq >= peekDistanceSqMin) {
@@ -285,6 +362,7 @@ class PointerTracker(
         trackedOutputPointer.value?.takeIf { it.id == move.id }?.let { trackedPointer ->
             val longPress = trackedPointer.longPress
             if (longPress.shouldShowExtendedPopup()) {
+                pendingGlidePoints.clear()
                 val position = move.position.normalized(size).let { position ->
                     Offset(
                         x = (position.x)
@@ -299,12 +377,68 @@ class PointerTracker(
                         longPress = longPress.copy(extendedFocusedIndex = newFocusedIndex),
                     )
                 }
+            } else if (pendingGlidePoints.isNotEmpty() && size.width > 0) {
+                move.historical.fastForEach { hist ->
+                    pendingGlidePoints.add(GlidePoint(hist.position, nowMs))
+                }
+                pendingGlidePoints.add(GlidePoint(move.position, nowMs))
+
+                val downPos = trackedPointer.down.position
+                val distPx = (move.position - downPos).getDistance()
+                val keyWidthPx = (trackedPointer.downKey.bounds.width * size.width).coerceAtLeast(1f)
+                val elapsedMs = (move.uptimeMillis - trackedPointer.down.uptimeMillis).coerceAtLeast(1L)
+                val velocityPxPerMs = distPx / elapsedMs
+
+                if (distPx > keyWidthPx * GLIDE_KEY_WIDTH_FACTOR &&
+                    (elapsedMs <= GLIDE_MAX_DETECT_TIME_MS || velocityPxPerMs >= GLIDE_MIN_VELOCITY_PX_PER_MS)
+                ) {
+                    // Transition from Output tap to Glide gesture
+                    trackedPointer.longPress.extendedJob?.cancel()
+                    trackedPointer.repeatJob?.cancel()
+                    cancelMultiTap()
+                    trackedOutputPointer.value = null
+                    fadingGlidePoints.value = emptyList()
+
+                    val initialPoints = pendingGlidePoints.toList()
+                    pendingGlidePoints.clear()
+                    initialPoints.fastForEach { pt ->
+                        glideTypingManager.onGlideAddPoint(
+                            GlideTypingGesture.Detector.Position(pt.position.x, pt.position.y)
+                        )
+                    }
+                    trackedGlidePointer.value = TrackedPointer.Glide(
+                        id = move.id,
+                        down = trackedPointer.down,
+                        downKey = trackedPointer.downKey,
+                        points = initialPoints,
+                    )
+                } else if (elapsedMs > GLIDE_MAX_DETECT_TIME_MS && distPx < keyWidthPx * 0.5f) {
+                    pendingGlidePoints.clear()
+                }
             }
         }
     }
 
     context(scope: CoroutineScope)
     suspend fun handleUp(up: PointerInputChange, size: IntSize) {
+        pendingGlidePoints.clear()
+        trackedGlidePointer.value?.takeIf { it.id == up.id }?.let { trackedGlide ->
+            val nowMs = System.currentTimeMillis()
+            val finalPoints = trackedGlide.points + GlidePoint(up.position, nowMs)
+            glideTypingManager.onGlideAddPoint(
+                GlideTypingGesture.Detector.Position(up.position.x, up.position.y)
+            )
+            glideTypingManager.onGlideComplete(
+                GlideTypingGesture.Detector.PointerData(
+                    positions = mutableListOf(),
+                    startTime = trackedGlide.down.uptimeMillis,
+                    isActuallyGesture = true,
+                )
+            )
+            fadingGlidePoints.value = finalPoints
+            trackedGlidePointer.value = null
+            return
+        }
         trackedPeekPointer.value?.takeIf { it.id == up.id }?.let { trackedPointer ->
             imeController.updateState {
                 trackedPointer.peekKey?.attrs?.output?.let { emit(it) }
@@ -359,6 +493,11 @@ class PointerTracker(
     }
 
     suspend fun cancelNonPresent(changes: List<PointerInputChange>) {
+        trackedGlidePointer.value?.id?.let { id ->
+            if (changes.fastAll { it.id != id }) {
+                cancelGlide()
+            }
+        }
         trackedPeekPointer.value?.id?.let { id ->
             if (changes.fastAll { it.id != id }) {
                 cancelPeek()
@@ -372,8 +511,16 @@ class PointerTracker(
     }
 
     suspend fun cancelAll() {
+        cancelGlide()
         cancelPeek()
         cancelOutput()
+    }
+
+    private fun cancelGlide() {
+        pendingGlidePoints.clear()
+        val trackedGlide = trackedGlidePointer.getAndUpdate { null } ?: return
+        fadingGlidePoints.value = trackedGlide.points
+        glideTypingManager.onGlideCancelled()
     }
 
     private suspend fun cancelPeek() {
@@ -390,6 +537,7 @@ class PointerTracker(
     }
 
     private suspend fun cancelOutput() {
+        pendingGlidePoints.clear()
         cancelMultiTap()
         val trackedPointer = trackedOutputPointer.getAndUpdate { null } ?: return
         trackedPointer.longPress.extendedJob?.cancel()
@@ -411,6 +559,7 @@ class PointerTracker(
     ): Job = scope.launch(Dispatchers.Default) {
         delay(longPressTimeout)
         mutateLocked {
+            pendingGlidePoints.clear()
             trackedMultiTapSeq.value?.let { multiTapSeq ->
                 multiTapSeq.commitJob?.cancel()
                 trackedMultiTapSeq.value = null
@@ -441,16 +590,27 @@ fun rememberPointerTracker(
     touchKeyboard: TouchKeyboard,
 ): PointerTracker {
     val prefs by FlorisPreferenceStore
+    val context = LocalContext.current
     val density = LocalDensity.current
     val imeController = LocalImeController.current
     val interactionController = LocalInteractionController.current
+    val glideTypingManager by context.glideTypingManager()
 
+    val glideEnabled by prefs.glide.enabled.collectAsState()
     val showSimplePopups by prefs.keyboard.popupEnabled.collectAsState()
     // TODO make configurable
     val peekDistanceSqMin = with(density) { 30.dp.toPx().pow(2) }
 
-    val pointerTracker = remember(touchKeyboard, showSimplePopups) {
-        PointerTracker(touchKeyboard, imeController, interactionController, showSimplePopups, peekDistanceSqMin)
+    val pointerTracker = remember(touchKeyboard, glideEnabled, showSimplePopups) {
+        PointerTracker(
+            touchKeyboard = touchKeyboard,
+            imeController = imeController,
+            interactionController = interactionController,
+            glideTypingManager = glideTypingManager,
+            glideEnabled = glideEnabled,
+            showSimplePopups = showSimplePopups,
+            peekDistanceSqMin = peekDistanceSqMin,
+        )
     }
 
     return pointerTracker

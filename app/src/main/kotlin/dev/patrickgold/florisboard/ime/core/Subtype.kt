@@ -33,7 +33,8 @@ import kotlinx.serialization.Serializable
 data class Subtype(
     val id: Long,
     val primaryLocale: FlorisLocale,
-    val secondaryLocales: List<FlorisLocale>,
+    val secondaryLocales: List<FlorisLocale> = emptyList(),
+    val layoutId: String = defaultLayoutIdForLocale(primaryLocale),
     val nlpProviders: SubtypeNlpProviderMap = SubtypeNlpProviderMap(),
 ) {
     companion object {
@@ -41,11 +42,44 @@ data class Subtype(
          * Subtype to use when prefs do not contain any valid subtypes.
          */
         val DEFAULT = Subtype(
-            id = -1,
+            id = 1,
             primaryLocale = FlorisLocale.from("en", "US"),
             secondaryLocales = emptyList(),
+            layoutId = "qwerty",
             nlpProviders = SubtypeNlpProviderMap(),
         )
+
+        val PRESET_ENGLISH = DEFAULT
+
+        val PRESET_SPANISH = Subtype(
+            id = 2,
+            primaryLocale = FlorisLocale.from("es", "ES"),
+            secondaryLocales = emptyList(),
+            layoutId = "spanish",
+            nlpProviders = SubtypeNlpProviderMap(),
+        )
+
+        val PRESET_FRENCH = Subtype(
+            id = 3,
+            primaryLocale = FlorisLocale.from("fr", "FR"),
+            secondaryLocales = emptyList(),
+            layoutId = "azerty",
+            nlpProviders = SubtypeNlpProviderMap(),
+        )
+
+        val DEFAULT_SUBTYPES = listOf(
+            PRESET_ENGLISH,
+            PRESET_SPANISH,
+            PRESET_FRENCH,
+        )
+
+        fun defaultLayoutIdForLocale(locale: FlorisLocale): String {
+            return when (locale.language.lowercase()) {
+                "es" -> "spanish"
+                "fr" -> "azerty"
+                else -> "qwerty"
+            }
+        }
     }
 
     /**
@@ -59,16 +93,17 @@ data class Subtype(
 
     /**
      * Converts this object into its short string representation, used for debugging. Format:
-     *  <id>/<language_tag>/<currency_set_name>
+     *  <id>/<language_tag>/<layout_id>
      */
     fun toShortString(): String {
         val languageTag = primaryLocale.languageTag()
-        return "$id/$languageTag"
+        return "$id/$languageTag/$layoutId"
     }
 
     fun equalsExcludingId(other: Subtype): Boolean {
         if (other.primaryLocale != primaryLocale) return false
         if (other.secondaryLocales != secondaryLocales) return false
+        if (other.layoutId != layoutId) return false
         if (other.nlpProviders != nlpProviders) return false
 
         return true

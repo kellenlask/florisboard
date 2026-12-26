@@ -42,9 +42,6 @@ import dev.patrickgold.florisboard.ime.text.key.KeyVariation
  *          |        1 |          |          | Is quick actions overflow visible
  *          |       1  |          |          | Is quick actions editor visible
  *          |    1     |          |          | Is composing enabled
- *          |   1      |          |          | Is character half-width enabled
- *          |  1       |          |          | Is Kana Kata enabled
- *          | 1        |          |          | Is Kana small
  *      111 |          |          |          | Ime Ui Mode
  *     1    |          |          |          | Layout Direction (0=LTR, 1=RTL)
  *
@@ -76,10 +73,6 @@ value class ImeStateFlags(val rawValue: ULong = STATE_ALL_ZERO) {
         const val F_IS_ACTIONS_OVERFLOW_VISIBLE: ULong =    0x00010000u
         const val F_IS_ACTIONS_EDITOR_VISIBLE: ULong =      0x00020000u
         const val F_IS_COMPOSING_ENABLED: ULong =           0x00100000u
-
-        const val F_IS_CHAR_HALF_WIDTH: ULong =             0x00200000u
-        const val F_IS_KANA_KATA: ULong =                   0x00400000u
-        const val F_IS_KANA_SMALL: ULong =                  0x00800000u
 
         const val F_IS_RTL_LAYOUT_DIRECTION: ULong =        0x08000000u
 
@@ -175,21 +168,6 @@ value class ImeStateFlags(val rawValue: ULong = STATE_ALL_ZERO) {
         get() = gettingFlag(F_IS_COMPOSING_ENABLED)
 
     fun withComposingEnabled(v: Boolean) = settingFlag(F_IS_COMPOSING_ENABLED, v)
-
-    val isKanaKata: Boolean
-        get() = gettingFlag(F_IS_KANA_KATA)
-
-    fun withKanaKata(v: Boolean) = settingFlag(F_IS_KANA_KATA, v)
-
-    val isCharHalfWidth: Boolean
-        get() = gettingFlag(F_IS_CHAR_HALF_WIDTH)
-
-    fun withCharHalfWidth(v: Boolean) = settingFlag(F_IS_CHAR_HALF_WIDTH, v)
-
-    val isKanaSmall: Boolean
-        get() = gettingFlag(F_IS_KANA_SMALL)
-
-    fun withKanaSmall(v: Boolean) = settingFlag(F_IS_KANA_SMALL, v)
 
     val debugShowDragAndDropHelpers: Boolean
         get() = gettingFlag(F_DEBUG_SHOW_DRAG_AND_DROP_HELPERS)

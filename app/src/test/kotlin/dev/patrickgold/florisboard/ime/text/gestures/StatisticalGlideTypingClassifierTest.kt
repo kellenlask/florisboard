@@ -213,4 +213,62 @@ class StatisticalGlideTypingClassifierTest : FunSpec({
         simulateSwipe(classifier, qwertyLayout, "stand").first() shouldBe "stand"
         simulateSwipe(classifier, qwertyLayout, "think").first() shouldBe "think"
     }
+
+    test("Unlearned all-caps acronyms are demoted in glide typing and unlocked once learned") {
+        val words = mapOf(
+            "and" to 247,
+            "ABS" to 134,
+            "pad" to 195,
+            "PDF" to 138,
+            "Mississippi" to 170,
+        )
+        val personalBoosts = mutableMapOf<String, Float>()
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { words.keys.toList() },
+            frequencyProvider = { _, w -> (words[w] ?: 1) / 255.0 },
+            contextBoostProvider = { _, _, w -> personalBoosts[w.lowercase()] ?: 0f },
+        )
+        classifier.setLayout(qwertyLayout, Subtype.PRESET_ENGLISH)
+
+        // Proper noun returns canonical casing even for a lowercase swipe path
+        simulateSwipe(classifier, qwertyLayout, "mississippi").first() shouldBe "Mississippi"
+
+        // Left-shifted swipe between "and" and "ABS" should strongly favor "and" over unlearned "ABS"
+        val keyA = qwertyLayout.first { it.code == 'a'.code }
+        val keyB = qwertyLayout.first { it.code == 'b'.code }
+        val keyN = qwertyLayout.first { it.code == 'n'.code }
+        val keyS = qwertyLayout.first { it.code == 's'.code }
+        val keyD = qwertyLayout.first { it.code == 'd'.code }
+        classifier.clear()
+        val midBN = GlideTypingGesture.Detector.Position(
+            x = keyB.centerX * 0.65f + keyN.centerX * 0.35f,
+            y = keyB.centerY,
+        )
+        val midSD = GlideTypingGesture.Detector.Position(
+            x = keyS.centerX * 0.65f + keyD.centerX * 0.35f,
+            y = keyS.centerY,
+        )
+        val pts = listOf(
+            GlideTypingGesture.Detector.Position(keyA.centerX, keyA.centerY),
+            midBN,
+            midSD,
+        )
+        for (i in 0 until pts.lastIndex) {
+            val a = pts[i]
+            val b = pts[i + 1]
+            for (s in 0..8) {
+                val t = s / 8f
+                classifier.addGesturePoint(
+                    GlideTypingGesture.Detector.Position(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t),
+                    force = i == pts.lastIndex - 1 && s == 8,
+                )
+            }
+        }
+        classifier.getSuggestions(5, true).first() shouldBe "and"
+
+        // Once the user learns an acronym (e.g. "PDF"), the glide penalty lifts and clean swipes select it
+        personalBoosts["pdf"] = 1.4f
+        classifier.invalidateSuggestionCache()
+        simulateSwipe(classifier, qwertyLayout, "pdf").first() shouldBe "PDF"
+    }
 })

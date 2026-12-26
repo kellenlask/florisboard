@@ -257,9 +257,18 @@ class WordSuggestionEngine(
             )
             if (dist <= maxWeightedDist) {
                 val freqBonus = 0.35f * (freqs[i] / 255f)
-                val personalBonus = 0.12f * personalBoostProvider(words[i])
+                val personalBoost = personalBoostProvider(words[i])
+                val personalBonus = 0.12f * personalBoost
                 val firstCharPenalty = if (candFolded[0] != inputFirst) 0.25f else 0f
-                val score = dist - freqBonus - personalBonus + firstCharPenalty
+                // Don't fuzzy-correct a typo into an obscure unlearned all-caps acronym
+                // (e.g. "gppd" -> "good", not "PPD"); exact matches like "pdf" -> "PDF"
+                // are handled separately before fuzzy matching.
+                val acronymPenalty = if (isAllCapsAcronym(words[i])) {
+                    (0.55f - personalBoost.coerceAtLeast(0f) * 0.45f).coerceAtLeast(0f)
+                } else {
+                    0f
+                }
+                val score = dist - freqBonus - personalBonus + firstCharPenalty + acronymPenalty
                 scored.add(score to Suggestion(words[i], freqs[i], isCorrection = true))
             }
         }
@@ -270,6 +279,18 @@ class WordSuggestionEngine(
 
     companion object {
         private val COMBINING_DIACRITICS = Regex("\\p{InCombiningDiacriticalMarks}+")
+
+        private fun isAllCapsAcronym(word: String): Boolean {
+            var letterCount = 0
+            for (i in word.indices) {
+                val ch = word[i]
+                if (ch.isLetter()) {
+                    if (!ch.isUpperCase()) return false
+                    letterCount++
+                }
+            }
+            return letterCount >= 2
+        }
 
         private val QWERTY_NEIGHBORS: Map<Char, String> = mapOf(
             'q' to "wa",

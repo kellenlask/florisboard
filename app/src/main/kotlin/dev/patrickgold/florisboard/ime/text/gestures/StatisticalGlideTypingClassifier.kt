@@ -112,6 +112,11 @@ class StatisticalGlideTypingClassifier(
         // Weight on normalized log-frequency prior ((freq - 128) / 127 in [0, 1])
         private const val FREQ_PRIOR_WEIGHT = 4.2f
 
+        // Glide-only penalty for unlearned all-caps acronyms (e.g. ABS, NFL, BBC, PDF, API)
+        // so they don't hijack common words until the user actually uses them.
+        private const val ACRONYM_GLIDE_PENALTY = 2.4f
+        private const val ACRONYM_BOOST_RELIEF = 2.0f
+
         // Relative weights of geometric terms
         private const val SHAPE_WEIGHT = 1.0f
         private const val LOCATION_WEIGHT = 1.8f
@@ -124,6 +129,23 @@ class StatisticalGlideTypingClassifier(
         private const val PRUNER_CACHE_SIZE = 5
 
         private val EmptyIntArray = IntArray(0)
+
+        /**
+         * Returns true when [word] is an all-uppercase acronym/initialism with at least 2 letters
+         * (e.g., `ABS`, `NFL`, `PDF`, `API`, `NASA`). Single-letter `I` and title-cased proper nouns
+         * like `Mississippi` return false.
+         */
+        internal fun isAllCapsAcronym(word: String): Boolean {
+            var letterCount = 0
+            for (i in word.indices) {
+                val ch = word[i]
+                if (ch.isLetter()) {
+                    if (!ch.isUpperCase()) return false
+                    letterCount++
+                }
+            }
+            return letterCount >= 2
+        }
 
         /**
          * Resolves a character from a dictionary word to one or more base key codes present on the active layout.
@@ -335,6 +357,11 @@ class StatisticalGlideTypingClassifier(
             val rawFreqNorm = frequencyProvider(subtype, word).toFloat()
             val freqPrior = (((rawFreqNorm * 255f) - 128f) / 127f).coerceIn(0f, 1f)
             val contextBoost = contextBoostProvider(subtype, previousWord, word)
+            val acronymPenalty = if (isAllCapsAcronym(word)) {
+                (ACRONYM_GLIDE_PENALTY - contextBoost.coerceAtLeast(0f) * ACRONYM_BOOST_RELIEF).coerceAtLeast(0f)
+            } else {
+                0f
+            }
 
             var bestWordScore = Float.NEGATIVE_INFINITY
             for (t in templates.indices) {
@@ -393,7 +420,8 @@ class StatisticalGlideTypingClassifier(
                     KEY_COVERAGE_WEIGHT * coverageLogP +
                     TURN_COVERAGE_WEIGHT * turnLogP +
                     FREQ_PRIOR_WEIGHT * freqPrior +
-                    contextBoost
+                    contextBoost -
+                    acronymPenalty
 
                 if (totalScore > bestWordScore) {
                     bestWordScore = totalScore

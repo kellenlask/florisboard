@@ -115,6 +115,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         }
         return withContext(Dispatchers.IO) {
             val loadedMap = LinkedHashMap<String, Int>(60000)
+            val caseIndex = HashMap<String, String>(60000)
             val locale = subtype.primaryLocale.base
             val suppressed = getSuppressedWordsSet()
             try {
@@ -122,8 +123,20 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 val rawData = appContext.assets.readText(assetPath)
                 val jsonData = Json.decodeFromString(wordDataSerializer, rawData)
                 for ((w, freq) in jsonData) {
-                    if (!suppressed.contains(w.lowercase(locale))) {
-                        loadedMap[w] = freq
+                    val lower = w.lowercase(locale)
+                    if (!suppressed.contains(lower)) {
+                        val existingKey = caseIndex[lower]
+                        if (existingKey != null) {
+                            val existingFreq = loadedMap[existingKey] ?: 0
+                            if (freq > existingFreq) {
+                                loadedMap.remove(existingKey)
+                                loadedMap[w] = freq
+                                caseIndex[lower] = w
+                            }
+                        } else {
+                            loadedMap[w] = freq
+                            caseIndex[lower] = w
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -131,23 +144,29 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             }
 
             val personalModel = getOrCreatePersonalModel(lang, locale)
-            // Merge user dictionary entries (both language-specific and all-languages)
+            fun upsertUserWord(rawWord: String, rawFreq: Int) {
+                val w = rawWord.trim()
+                if (w.isEmpty()) return
+                val lower = w.lowercase(locale)
+                if (suppressed.contains(lower)) return
+                val existingKey = caseIndex[lower]
+                val existingFreq = if (existingKey != null) loadedMap.remove(existingKey) ?: 0 else 0
+                loadedMap[w] = maxOf(existingFreq, rawFreq.coerceIn(1, 255))
+                caseIndex[lower] = w
+                personalModel.rememberDisplayCase(w)
+            }
+            // Merge user dictionary entries (both language-specific and all-languages),
+            // letting user casing override any bundled case-variant entry.
             tryOrNull {
                 val dictManager = DictionaryManager.default()
                 dictManager.loadUserDictionariesIfNecessary()
                 val localesToQuery = listOf(subtype.primaryLocale, null)
                 for (loc in localesToQuery) {
                     dictManager.florisUserDictionaryDao()?.queryAll(loc)?.forEach { entry ->
-                        if (entry.word.isNotBlank() && !suppressed.contains(entry.word.lowercase(locale))) {
-                            loadedMap[entry.word] = maxOf(loadedMap[entry.word] ?: 0, entry.freq.coerceIn(1, 255))
-                            personalModel.rememberDisplayCase(entry.word)
-                        }
+                        upsertUserWord(entry.word, entry.freq)
                     }
                     dictManager.systemUserDictionaryDao()?.queryAll(loc)?.forEach { entry ->
-                        if (entry.word.isNotBlank() && !suppressed.contains(entry.word.lowercase(locale))) {
-                            loadedMap[entry.word] = maxOf(loadedMap[entry.word] ?: 0, entry.freq.coerceIn(1, 255))
-                            personalModel.rememberDisplayCase(entry.word)
-                        }
+                        upsertUserWord(entry.word, entry.freq)
                     }
                 }
             }
@@ -386,13 +405,24 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             flogError { "Failed to insert '$word' into user dictionary: $e" }
         }
 
+        val locales = localeByLanguage.withLock { HashMap(it) }
         val updatedLangs = wordDataByLanguage.withLock { byLang ->
             byLang.map { (lang, map) ->
-                map[word] = maxOf(map[word] ?: 0, freq)
+                val locale = locales[lang] ?: Locale.forLanguageTag(lang)
+                val targetLower = word.lowercase(locale)
+                var existingFreq = 0
+                val iter = map.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (entry.key.lowercase(locale) == targetLower) {
+                        existingFreq = maxOf(existingFreq, entry.value)
+                        iter.remove()
+                    }
+                }
+                map[word] = maxOf(existingFreq, freq)
                 lang to LinkedHashMap(map)
             }
         }
-        val locales = localeByLanguage.withLock { HashMap(it) }
         for ((lang, mapCopy) in updatedLangs) {
             val locale = locales[lang] ?: Locale.forLanguageTag(lang)
             val newList = mapCopy.keys.toList()

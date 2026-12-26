@@ -386,6 +386,14 @@ class ImeController(
             clearLastGestureCommit()
 
             val rawText = value.toText()
+            val textBefore = state.content.surroundingText.textBefore
+            val autoCapStandaloneI = !hadRecentGestureCommit &&
+                !state.editor.info.isRawInputEditor &&
+                state.flags.keyVariation == KeyVariation.NORMAL &&
+                state.content.selection.isCollapsed() &&
+                subtypeManager.activeSubtype.primaryLocale.language.equals("en", ignoreCase = true) &&
+                shouldAutoCapitalizeStandaloneI(textBefore, rawText)
+
             if (
                 !hadRecentGestureCommit &&
                 isLearningAllowed() &&
@@ -393,11 +401,11 @@ class ImeController(
                 rawText.isNotEmpty() &&
                 (rawText[0].isWhitespace() || rawText[0] in ".,!?;:)")
             ) {
-                PersonalLanguageModel.extractCompletedWordAndPrev(state.content.surroundingText.textBefore)
+                PersonalLanguageModel.extractCompletedWordAndPrev(textBefore)
                     ?.let { (prevWord, completedWord) ->
                         nlpManagerOrNull?.recordWordCommitted(
                             subtype = subtypeManager.activeSubtype,
-                            word = completedWord,
+                            word = if (autoCapStandaloneI) "I" else completedWord,
                             previousWord = prevWord,
                             weight = 1.0f,
                             isPrivateSession = false,
@@ -405,11 +413,17 @@ class ImeController(
                     }
             }
 
+            if (autoCapStandaloneI) {
+                replaceCharactersBeforeCursor(1, "I$rawText")
+                refreshNlpSuggestions()
+                return
+            }
+
             val effectiveValue = if (
                 hadRecentGestureCommit &&
                 !state.editor.info.isRawInputEditor &&
                 state.content.selection.isCollapsed() &&
-                shouldInsertLeadingSpace(state.content.surroundingText.textBefore, rawText)
+                shouldInsertLeadingSpace(textBefore, rawText)
             ) {
                 " $rawText".asK3String()
             } else {
@@ -952,6 +966,23 @@ class ImeController(
 
     companion object {
         private val NEWLINE_SEQ = "\n".asK3String()
+
+        /**
+         * Returns true when [textBefore] ends with a standalone lowercase English pronoun `i`
+         * and [nextText] begins with whitespace, sentence/closing punctuation, or an apostrophe
+         * (e.g., `"i "` -> `"I "`, `"hello i."` -> `"hello I."`, `"i'"` -> `"I'"`).
+         */
+        internal fun shouldAutoCapitalizeStandaloneI(textBefore: String, nextText: String): Boolean {
+            if (textBefore.isEmpty() || nextText.isEmpty()) return false
+            if (textBefore.last() != 'i') return false
+            val trigger = nextText[0]
+            if (!trigger.isWhitespace() && trigger !in ".,!?;:)'’") return false
+            if (textBefore.length >= 2) {
+                val prev = textBefore[textBefore.length - 2]
+                if (prev.isLetterOrDigit() || prev == '\'' || prev == '’') return false
+            }
+            return true
+        }
     }
 }
 

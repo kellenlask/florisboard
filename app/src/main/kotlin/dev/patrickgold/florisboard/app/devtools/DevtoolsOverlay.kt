@@ -107,21 +107,23 @@ private fun LiveGlideDiagnosticsHudOverlay() {
     val stats by InferenceDiagnostics.statsFlow.collectAsState()
     val trace = stats.lastGlide
     val retentionStr = stats.glideRetentionRatePct?.let { "${"%.0f".format(it)}%" } ?: "—"
+    val shadowStr = stats.shadowAgreementPct?.let { " · A/B=${"%.0f".format(it)}%" } ?: ""
     DevtoolsOverlayBox(
         title = if (trace == null) {
-            "KBoard HUD · waiting for swipe (ret=$retentionStr)"
+            "KBoard HUD · waiting for swipe (ret=$retentionStr$shadowStr)"
         } else {
             val ctx = listOfNotNull(trace.prevPrevWord, trace.prevWord).joinToString(" ").ifEmpty { "—" }
-            "${"%.1f".format(trace.inferenceTimeMs)}ms · ${trace.prunedCandidateCount}c · ${trace.turningPointCount}t · ctx[$ctx] · ret=$retentionStr"
+            "${"%.1f".format(trace.inferenceTimeMs)}ms · ${trace.prunedCandidateCount}c · ${trace.turningPointCount}t · ctx[$ctx] · ret=$retentionStr$shadowStr"
         }
     ) {
         if (trace != null) {
             Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
                 for ((idx, c) in trace.topCandidates.take(3).withIndex()) {
-                    val w = c.word.take(11).padEnd(11)
+                    val w = c.word.take(10).padEnd(10)
+                    val llmPart = if (c.llmBoostTerm != 0f) " llm:${"%+.1f".format(c.llmBoostTerm)}" else ""
                     val acroPart = if (c.acronymPenalty > 0f) " a:${"%.1f".format(-c.acronymPenalty)}" else ""
                     Text(
-                        text = "${idx + 1}.$w ${"%+5.2f".format(c.totalScore)} (g:${"%+.1f".format(c.geometryTerm)} t:${"%+.1f".format(c.turnTerm)} f:${"%+.1f".format(c.freqTerm)} lm:${"%+.1f".format(c.lmBoostTerm)}$acroPart)",
+                        text = "${idx + 1}.$w ${"%+5.2f".format(c.totalScore)} (g:${"%+.1f".format(c.geometryTerm)} t:${"%+.1f".format(c.turnTerm)} f:${"%+.1f".format(c.freqTerm)} lm:${"%+.1f".format(c.lmBoostTerm)}$llmPart$acroPart)",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         lineHeight = 14.sp,

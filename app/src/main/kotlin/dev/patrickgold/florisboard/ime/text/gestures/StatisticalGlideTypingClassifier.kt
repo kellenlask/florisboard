@@ -25,6 +25,7 @@ import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.ScoredCandidateTrace
+import dev.patrickgold.florisboard.ime.nlp.latin.PredictionEngineMode
 import dev.patrickgold.florisboard.nlpManager
 import java.text.Normalizer
 import kotlin.math.abs
@@ -46,6 +47,8 @@ class StatisticalGlideTypingClassifier(
     private val trigramContextBoostProvider: ((Subtype, String?, String?, String) -> Float)? = null,
     private val weightsProvider: () -> ScoringWeights = { ScoringWeights.Default },
     private val traceListener: ((GlideSwipeTrace) -> Unit)? = null,
+    private val llmTopCandidateScorer: ((String, Array<String>) -> FloatArray?)? = null,
+    private val shadowComparisonCallback: ((String, List<ScoredCandidateTrace>, Float) -> Unit)? = null,
 ) : GlideTypingClassifier {
 
     data class ScoringWeights(
@@ -53,6 +56,7 @@ class StatisticalGlideTypingClassifier(
         val contextBoostScale: Float = 1.0f,
         val turnCoverageWeight: Float = TURN_COVERAGE_WEIGHT,
         val acronymPenalty: Float = ACRONYM_GLIDE_PENALTY,
+        val llmWeight: Float = 0f,
     ) {
         companion object {
             val Default = ScoringWeights()
@@ -72,14 +76,30 @@ class StatisticalGlideTypingClassifier(
         },
         weightsProvider = {
             val prefs by FlorisPreferenceStore
+            val engineMode = prefs.llm.engineMode.get()
             ScoringWeights(
                 freqPriorWeight = (prefs.glide.freqPriorWeightPercent.get().coerceIn(0, 800)) / 100f,
                 contextBoostScale = (prefs.glide.contextBoostScalePercent.get().coerceIn(0, 200)) / 100f,
                 turnCoverageWeight = (prefs.glide.turnCoverageWeightPercent.get().coerceIn(0, 200)) / 100f,
                 acronymPenalty = (prefs.glide.acronymPenaltyPercent.get().coerceIn(0, 500)) / 100f,
+                llmWeight = if (engineMode == PredictionEngineMode.LLM_HYBRID) {
+                    (prefs.llm.glideWeightPercent.get().coerceIn(0, 150)) / 100f
+                } else {
+                    0f
+                },
             )
         },
         traceListener = { trace -> InferenceDiagnostics.recordGlideTrace(trace) },
+        llmTopCandidateScorer = { contextText, candidates ->
+            nlpManager.scoreLlmCandidatesIfWarm(contextText, candidates)
+        },
+        shadowComparisonCallback = { contextText, topTraces, _ ->
+            val prefs by FlorisPreferenceStore
+            if (prefs.llm.engineMode.get() == PredictionEngineMode.SHADOW_AB) {
+                val weight = (prefs.llm.glideWeightPercent.get().coerceIn(0, 150)) / 100f
+                nlpManager.runShadowLlmGlideComparison(contextText, topTraces, weight)
+            }
+        },
     )
 
     private val gesture = Gesture()
@@ -160,6 +180,7 @@ class StatisticalGlideTypingClassifier(
         private const val SUGGESTION_CACHE_SIZE = 5
         private const val PRUNER_CACHE_SIZE = 5
         private const val TEMPLATE_CACHE_SIZE = 6000
+        private const val LLM_RERANK_POOL_SIZE = 24
 
         private val EmptyIntArray = IntArray(0)
 
@@ -322,6 +343,8 @@ class StatisticalGlideTypingClassifier(
         val previousWord: String?,
         val prevPrevWord: String? = null,
         val weights: ScoringWeights = ScoringWeights.Default,
+        val llmContextTail: String? = null,
+        val gestureCompleted: Boolean = false,
     )
 
     private val lruSuggestionCache = LruCache<SuggestionCacheKey, List<String>>(SUGGESTION_CACHE_SIZE)
@@ -331,7 +354,7 @@ class StatisticalGlideTypingClassifier(
     }
 
     override fun getSuggestions(maxSuggestionCount: Int, gestureCompleted: Boolean): List<String> {
-        return getSuggestions(maxSuggestionCount, gestureCompleted, previousWord = null, prevPrevWord = null)
+        return getSuggestions(maxSuggestionCount, gestureCompleted, previousWord = null, prevPrevWord = null, contextText = null)
     }
 
     fun getSuggestions(
@@ -339,23 +362,46 @@ class StatisticalGlideTypingClassifier(
         gestureCompleted: Boolean,
         previousWord: String?,
         prevPrevWord: String? = null,
+        contextText: String? = null,
     ): List<String> {
         if (!ready || gesture.isEmpty) return emptyList()
         val normalizedPrev = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         val normalizedPrevPrev = prevPrevWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         val weights = weightsProvider()
-        val lookupKey = SuggestionCacheKey(this.gesture, maxSuggestionCount, normalizedPrev, normalizedPrevPrev, weights)
+        val llmContextTail = if (weights.llmWeight > 0f && !contextText.isNullOrBlank()) {
+            contextText.trimEnd().takeLast(64)
+        } else {
+            null
+        }
+        val lookupKey = SuggestionCacheKey(
+            this.gesture,
+            maxSuggestionCount,
+            normalizedPrev,
+            normalizedPrevPrev,
+            weights,
+            llmContextTail,
+            gestureCompleted,
+        )
         return when (val cached = lruSuggestionCache.get(lookupKey)) {
             null -> {
                 val suggestions = unCachedGetSuggestions(
                     maxSuggestionCount = maxSuggestionCount,
                     previousWord = normalizedPrev,
                     prevPrevWord = normalizedPrevPrev,
+                    contextText = contextText,
                     weights = weights,
                     gestureCompleted = gestureCompleted,
                 )
                 lruSuggestionCache.put(
-                    SuggestionCacheKey(this.gesture.clone(), maxSuggestionCount, normalizedPrev, normalizedPrevPrev, weights),
+                    SuggestionCacheKey(
+                        this.gesture.clone(),
+                        maxSuggestionCount,
+                        normalizedPrev,
+                        normalizedPrevPrev,
+                        weights,
+                        llmContextTail,
+                        gestureCompleted,
+                    ),
                     suggestions,
                 )
                 suggestions
@@ -368,13 +414,19 @@ class StatisticalGlideTypingClassifier(
         maxSuggestionCount: Int,
         previousWord: String?,
         prevPrevWord: String?,
+        contextText: String?,
         weights: ScoringWeights,
         gestureCompleted: Boolean,
     ): List<String> {
         val startNs = if (traceListener != null) System.nanoTime() else 0L
-        val candidates = ArrayList<String>(maxSuggestionCount + 1)
-        val candidateScores = ArrayList<Float>(maxSuggestionCount + 1) // higher log-score is better
-        val candidateTraces = if (traceListener != null) ArrayList<ScoredCandidateTrace>(maxSuggestionCount + 1) else null
+        val useLlmRerank = weights.llmWeight > 0f && llmTopCandidateScorer != null && !contextText.isNullOrBlank()
+        val runShadow = gestureCompleted && shadowComparisonCallback != null && !contextText.isNullOrBlank()
+        val poolLimit = if (useLlmRerank || runShadow) maxOf(maxSuggestionCount, LLM_RERANK_POOL_SIZE) else maxSuggestionCount
+        val collectTraces = traceListener != null || runShadow
+
+        val candidates = ArrayList<String>(poolLimit + 1)
+        val candidateScores = ArrayList<Float>(poolLimit + 1) // higher log-score is better
+        val candidateTraces = if (collectTraces) ArrayList<ScoredCandidateTrace>(poolLimit + 1) else null
         val sampleKey = keys.firstOrNull() ?: return emptyList()
         val subtype = currentSubtype ?: return emptyList()
         val keyW = sampleKey.width.coerceAtLeast(1f)
@@ -500,7 +552,7 @@ class StatisticalGlideTypingClassifier(
             while (insertIdx < candidateScores.size && candidateScores[insertIdx] >= bestWordScore) {
                 insertIdx++
             }
-            if (insertIdx < maxSuggestionCount) {
+            if (insertIdx < poolLimit) {
                 candidateScores.add(insertIdx, bestWordScore)
                 candidates.add(insertIdx, word)
                 candidateTraces?.add(
@@ -519,12 +571,69 @@ class StatisticalGlideTypingClassifier(
                         acronymPenalty = acronymPenalty,
                     ),
                 )
-                if (candidateScores.size > maxSuggestionCount) {
-                    candidateScores.removeAt(maxSuggestionCount)
-                    candidates.removeAt(maxSuggestionCount)
-                    candidateTraces?.removeAt(maxSuggestionCount)
+                if (candidateScores.size > poolLimit) {
+                    candidateScores.removeAt(poolLimit)
+                    candidates.removeAt(poolLimit)
+                    candidateTraces?.removeAt(poolLimit)
                 }
             }
+        }
+
+        // Optional Shadow A/B comparison (fire-and-forget on background thread, zero swipe latency)
+        if (runShadow && candidateTraces != null && candidateTraces.size >= 2 && contextText != null) {
+            shadowComparisonCallback?.invoke(contextText, candidateTraces.toList(), weights.llmWeight)
+        }
+
+        // Optional LLM Hybrid top-K re-ranking (single O(1) JNI lookup against pre-evaluated logits)
+        val scorer = llmTopCandidateScorer
+        if (useLlmRerank && scorer != null && contextText != null && candidates.isNotEmpty()) {
+            val boosts = scorer.invoke(contextText, candidates.toTypedArray())
+            if (boosts != null && boosts.size == candidates.size) {
+                val n = candidates.size
+                val order = IntArray(n) { it }
+                for (i in 0 until n) {
+                    val llmTerm = weights.llmWeight * boosts[i]
+                    candidateScores[i] = candidateScores[i] + llmTerm
+                    candidateTraces?.let { traces ->
+                        val t = traces[i]
+                        traces[i] = t.copy(
+                            totalScore = t.totalScore + llmTerm,
+                            llmBoostTerm = llmTerm,
+                        )
+                    }
+                }
+                // Simple insertion sort on small pool (<= 24 items)
+                for (i in 1 until n) {
+                    val keyIdx = order[i]
+                    val keyScore = candidateScores[keyIdx]
+                    var j = i - 1
+                    while (j >= 0 && candidateScores[order[j]] < keyScore) {
+                        order[j + 1] = order[j]
+                        j--
+                    }
+                    order[j + 1] = keyIdx
+                }
+                val sortedCandidates = ArrayList<String>(n)
+                val sortedTraces = candidateTraces?.let { ArrayList<ScoredCandidateTrace>(n) }
+                for (idx in order) {
+                    sortedCandidates.add(candidates[idx])
+                    if (candidateTraces != null && sortedTraces != null) {
+                        sortedTraces.add(candidateTraces[idx])
+                    }
+                }
+                candidates.clear()
+                candidates.addAll(sortedCandidates)
+                if (candidateTraces != null && sortedTraces != null) {
+                    candidateTraces.clear()
+                    candidateTraces.addAll(sortedTraces)
+                }
+            }
+        }
+
+        val finalCandidates = if (candidates.size > maxSuggestionCount) {
+            ArrayList(candidates.subList(0, maxSuggestionCount))
+        } else {
+            candidates
         }
 
         if (traceListener != null && candidateTraces != null) {
@@ -545,7 +654,7 @@ class StatisticalGlideTypingClassifier(
             )
         }
 
-        return candidates
+        return finalCandidates
     }
 
     override fun clear() {

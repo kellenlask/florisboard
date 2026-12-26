@@ -96,6 +96,10 @@ configure<ApplicationExtension> {
         compose = true
     }
 
+    androidResources {
+        noCompress += "gguf"
+    }
+
     buildTypes {
         named("debug") {
             applicationIdSuffix = ".debug"

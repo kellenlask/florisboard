@@ -42,6 +42,8 @@ import dev.patrickgold.florisboard.ime.media.emoji.EmojiHistory
 import dev.patrickgold.florisboard.ime.media.emoji.EmojiSkinTone
 import dev.patrickgold.florisboard.ime.media.emoji.EmojiSuggestionType
 import dev.patrickgold.florisboard.ime.nlp.SpellingLanguageMode
+import dev.patrickgold.florisboard.ime.nlp.latin.LlmModelChoice
+import dev.patrickgold.florisboard.ime.nlp.latin.PredictionEngineMode
 import dev.patrickgold.florisboard.ime.smartbar.CandidatesDisplayMode
 import dev.patrickgold.florisboard.ime.smartbar.ExtendedActionsPlacement
 import dev.patrickgold.florisboard.ime.smartbar.IncognitoDisplayMode
@@ -383,6 +385,38 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
         val showLiveDiagnosticsHud = boolean(
             key = "glide__show_live_diagnostics_hud",
             default = false,
+        )
+    }
+
+    val llm = Llm()
+    inner class Llm {
+        val engineMode = enum(
+            key = "llm__engine_mode",
+            default = PredictionEngineMode.NGRAM_ONLY,
+        )
+        val modelChoice = enum(
+            key = "llm__model_choice",
+            default = LlmModelChoice.SMOLLM2_135M,
+        )
+        val customModelPath = string(
+            key = "llm__custom_model_path",
+            default = "",
+        )
+        val customModelName = string(
+            key = "llm__custom_model_name",
+            default = "",
+        )
+        val glideWeightPercent = int(
+            key = "llm__glide_weight_percent",
+            default = 45,
+        )
+        val personalStylePriming = boolean(
+            key = "llm__personal_style_priming",
+            default = true,
+        )
+        val threadCount = int(
+            key = "llm__thread_count",
+            default = 4,
         )
     }
 

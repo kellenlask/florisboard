@@ -34,6 +34,7 @@ data class ScoredCandidateTrace(
     val turnTerm: Float,
     val freqTerm: Float,
     val lmBoostTerm: Float,
+    val llmBoostTerm: Float = 0f,
     val acronymPenalty: Float,
 ) {
     /** Sum of geometric alignment terms (shape + location + start/end + length + key coverage). */
@@ -71,6 +72,18 @@ data class TapQueryTrace(
 )
 
 /**
+ * Shadow A/B comparison event contrasting N-gram #1 vs. LLM #1 on the exact same swipe.
+ */
+data class ShadowAbEntry(
+    val timestampMs: Long,
+    val context: String,
+    val ngramTop1: String,
+    val llmTop1: String,
+    val agreed: Boolean,
+    val llmEvalMs: Float,
+)
+
+/**
  * Immutable snapshot of live session telemetry for the Inference Lab screen and live HUD overlay.
  */
 data class SessionStatsSnapshot(
@@ -78,11 +91,15 @@ data class SessionStatsSnapshot(
     val recentGlides: List<GlideSwipeTrace> = emptyList(),
     val lastTap: TapQueryTrace? = null,
     val recentTapLatenciesMs: List<Float> = emptyList(),
+    val recentLlmEvalLatenciesMs: List<Float> = emptyList(),
     val totalGlideCommits: Int = 0,
     val totalGlideBackspaces: Int = 0,
     val totalSmartbarReplacements: Int = 0,
     val totalNextWordAccepts: Int = 0,
     val totalTapQueries: Int = 0,
+    val shadowTotal: Int = 0,
+    val shadowAgreed: Int = 0,
+    val recentShadowDisagreements: List<ShadowAbEntry> = emptyList(),
 ) {
     val avgGlideMs: Float
         get() = if (recentGlides.isEmpty()) 0f else recentGlides.sumOf { it.inferenceTimeMs.toDouble() }.toFloat() / recentGlides.size
@@ -98,6 +115,15 @@ data class SessionStatsSnapshot(
 
     val p95TapMs: Float
         get() = percentile(recentTapLatenciesMs, 0.95f)
+
+    val avgLlmEvalMs: Float
+        get() = if (recentLlmEvalLatenciesMs.isEmpty()) 0f else recentLlmEvalLatenciesMs.sum() / recentLlmEvalLatenciesMs.size
+
+    val p95LlmEvalMs: Float
+        get() = percentile(recentLlmEvalLatenciesMs, 0.95f)
+
+    val shadowAgreementPct: Float?
+        get() = if (shadowTotal <= 0) null else 100f * shadowAgreed / shadowTotal.toFloat()
 
     /**
      * Real-world Top-1 glide retention rate for this session:
@@ -124,10 +150,14 @@ data class SessionStatsSnapshot(
 object InferenceDiagnostics {
     private const val MAX_RECENT_GLIDES = 30
     private const val MAX_RECENT_TAPS = 60
+    private const val MAX_RECENT_LLM_EVALS = 60
+    private const val MAX_SHADOW_DISAGREEMENTS = 15
 
     private val lock = Any()
     private val recentGlides = ArrayDeque<GlideSwipeTrace>(MAX_RECENT_GLIDES + 1)
     private val recentTapLatencies = ArrayDeque<Float>(MAX_RECENT_TAPS + 1)
+    private val recentLlmEvalLatencies = ArrayDeque<Float>(MAX_RECENT_LLM_EVALS + 1)
+    private val recentShadowDisagreements = ArrayDeque<ShadowAbEntry>(MAX_SHADOW_DISAGREEMENTS + 1)
 
     private var lastGlide: GlideSwipeTrace? = null
     private var lastTap: TapQueryTrace? = null
@@ -136,6 +166,8 @@ object InferenceDiagnostics {
     private var totalSmartbarReplacements = 0
     private var totalNextWordAccepts = 0
     private var totalTapQueries = 0
+    private var shadowTotal = 0
+    private var shadowAgreed = 0
 
     private val _statsFlow = MutableStateFlow(SessionStatsSnapshot())
     val statsFlow: StateFlow<SessionStatsSnapshot> = _statsFlow.asStateFlow()
@@ -193,10 +225,37 @@ object InferenceDiagnostics {
         }
     }
 
+    fun recordLlmEvalLatency(ms: Float) {
+        synchronized(lock) {
+            if (recentLlmEvalLatencies.size >= MAX_RECENT_LLM_EVALS) {
+                recentLlmEvalLatencies.removeFirst()
+            }
+            recentLlmEvalLatencies.addLast(ms)
+            publishLocked()
+        }
+    }
+
+    fun recordShadowAb(entry: ShadowAbEntry) {
+        synchronized(lock) {
+            shadowTotal++
+            if (entry.agreed) {
+                shadowAgreed++
+            } else {
+                if (recentShadowDisagreements.size >= MAX_SHADOW_DISAGREEMENTS) {
+                    recentShadowDisagreements.removeFirst()
+                }
+                recentShadowDisagreements.addLast(entry)
+            }
+            publishLocked()
+        }
+    }
+
     fun resetSessionStats() {
         synchronized(lock) {
             recentGlides.clear()
             recentTapLatencies.clear()
+            recentLlmEvalLatencies.clear()
+            recentShadowDisagreements.clear()
             lastGlide = null
             lastTap = null
             totalGlideCommits = 0
@@ -204,6 +263,8 @@ object InferenceDiagnostics {
             totalSmartbarReplacements = 0
             totalNextWordAccepts = 0
             totalTapQueries = 0
+            shadowTotal = 0
+            shadowAgreed = 0
             publishLocked()
         }
     }
@@ -214,11 +275,15 @@ object InferenceDiagnostics {
             recentGlides = recentGlides.toList().asReversed(),
             lastTap = lastTap,
             recentTapLatenciesMs = recentTapLatencies.toList(),
+            recentLlmEvalLatenciesMs = recentLlmEvalLatencies.toList(),
             totalGlideCommits = totalGlideCommits,
             totalGlideBackspaces = totalGlideBackspaces,
             totalSmartbarReplacements = totalSmartbarReplacements,
             totalNextWordAccepts = totalNextWordAccepts,
             totalTapQueries = totalTapQueries,
+            shadowTotal = shadowTotal,
+            shadowAgreed = shadowAgreed,
+            recentShadowDisagreements = recentShadowDisagreements.toList().asReversed(),
         )
     }
 }

@@ -155,7 +155,7 @@ fun TypingScreen() {
                     shapes = ListItemDefaults.segmentedShapes(1, count),
                     icon = Icons.Default.Analytics,
                     title = "Inference Lab & Live Stats",
-                    summary = "Inspect live glide scores, session latency, personal n-grams, and classifier weights",
+                    summary = "On-device LLM A/B switcher, live glide score breakdown, session latency, and weights",
                     onClick = { navController.navigate(Routes.Settings.InferenceLab) },
                 )
             }

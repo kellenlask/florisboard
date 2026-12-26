@@ -17,6 +17,7 @@
 package dev.patrickgold.florisboard.ime.nlp.latin
 
 import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.widget.Toast
@@ -28,6 +29,8 @@ import dev.patrickgold.florisboard.ime.dictionary.DictionaryManager
 import dev.patrickgold.florisboard.ime.dictionary.UserDictionaryEntry
 import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
+import dev.patrickgold.florisboard.ime.nlp.ScoredCandidateTrace
+import dev.patrickgold.florisboard.ime.nlp.ShadowAbEntry
 import dev.patrickgold.florisboard.ime.nlp.SpellingProvider
 import dev.patrickgold.florisboard.ime.nlp.SpellingResult
 import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
@@ -41,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.MapSerializer
@@ -79,6 +83,10 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     private val glideTypingManager by context.glideTypingManager()
     private val prefs by FlorisPreferenceStore
     private val ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val llmPredictor = LlmPredictor(context.applicationContext)
+
+    val llmStatusFlow: StateFlow<LlmStatus>
+        get() = llmPredictor.statusFlow
 
     private val wordDataByLanguage = guardedByLock { mutableMapOf<String, LinkedHashMap<String, Int>>() }
     private val wordListByLanguage = guardedByLock { mutableMapOf<String, List<String>>() }
@@ -225,7 +233,70 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
 
     override suspend fun preload(subtype: Subtype) = withContext(Dispatchers.IO) {
         ensureLanguageLoaded(subtype)
+        syncLlmWithPreferences(subtype)
         Unit
+    }
+
+    fun syncLlmWithPreferences(subtype: Subtype) {
+        val lang = langCodeFor(subtype)
+        val topWords = personalModelByLanguage[lang]
+            ?.snapshotStats(16)
+            ?.topUnigrams
+            ?.map { it.first }
+            ?: emptyList()
+        llmPredictor.syncWithPreferences(topWords)
+    }
+
+    suspend fun importCustomLlmModel(uri: Uri, displayName: String): Result<File> {
+        return llmPredictor.importCustomModel(uri, displayName)
+    }
+
+    fun precomputeLlmContext(textBefore: String) {
+        if (prefs.llm.engineMode.get() == PredictionEngineMode.NGRAM_ONLY) return
+        if (!llmPredictor.isReady) return
+        llmPredictor.precomputeContextAsync(textBefore)
+    }
+
+    fun scoreLlmCandidatesIfWarm(textBefore: String, candidates: Array<String>): FloatArray? {
+        if (prefs.llm.engineMode.get() != PredictionEngineMode.LLM_HYBRID) return null
+        return llmPredictor.scoreCandidatesIfWarm(textBefore, candidates)
+    }
+
+    fun runShadowLlmGlideComparison(
+        textBefore: String,
+        topTraces: List<ScoredCandidateTrace>,
+        llmWeight: Float,
+    ) {
+        if (prefs.llm.engineMode.get() != PredictionEngineMode.SHADOW_AB) return
+        if (!llmPredictor.isReady || topTraces.size < 2) return
+        val candidateWords = Array(topTraces.size) { topTraces[it].word }
+        ioScope.launch {
+            val result = llmPredictor.scoreCandidatesAsync(textBefore, candidateWords) ?: return@launch
+            val (boosts, evalMs) = result
+            if (boosts.size != topTraces.size) return@launch
+            val ngramTop1 = topTraces[0].word
+            var bestIdx = 0
+            var bestScore = Float.NEGATIVE_INFINITY
+            for (i in topTraces.indices) {
+                val score = topTraces[i].totalScore + llmWeight * boosts[i]
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = i
+                }
+            }
+            val llmTop1 = topTraces[bestIdx].word
+            val shortCtx = textBefore.trimEnd().takeLast(32)
+            InferenceDiagnostics.recordShadowAb(
+                ShadowAbEntry(
+                    timestampMs = System.currentTimeMillis(),
+                    context = shortCtx,
+                    ngramTop1 = ngramTop1,
+                    llmTop1 = llmTop1,
+                    agreed = ngramTop1.equals(llmTop1, ignoreCase = true),
+                    llmEvalMs = evalMs,
+                )
+            )
+        }
     }
 
     override suspend fun spell(
@@ -268,17 +339,21 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         val composingWord = extractActiveWord(content)
         if (composingWord.isNullOrEmpty()) {
             // Next-word predictions when cursor is right after a space following a word
-            if (!prefs.suggestion.nextWordPredictionsEnabled.get()) return emptyList()
             if (content.selection.isNotCollapsed()) return emptyList()
             if (textBefore.isEmpty() || !textBefore.last().isWhitespace() || textBefore.last() == '\n') {
+                return emptyList()
+            }
+            if (!prefs.suggestion.nextWordPredictionsEnabled.get()) {
+                precomputeLlmContext(textBefore)
                 return emptyList()
             }
             val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsBeforeActive(textBefore)
             if (prevWord == null) return emptyList()
             val suppressed = getSuppressedWordsSet()
-            val nextWords = personalModel.predictNextWords(
+            val maxNext = maxCandidateCount.coerceAtMost(5)
+            val ngramNextWords = personalModel.predictNextWords(
                 prevWord = prevWord,
-                maxCount = maxCandidateCount.coerceAtMost(5),
+                maxCount = maxNext,
                 canonicalFormatter = { wordKey ->
                     if (suppressed.contains(wordKey)) {
                         null
@@ -288,6 +363,46 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 },
                 prevPrevWord = prevPrevWord,
             )
+            val engineMode = prefs.llm.engineMode.get()
+            val nextWords = if (engineMode == PredictionEngineMode.LLM_HYBRID && llmPredictor.isReady) {
+                val llmRaw = llmPredictor.predictNextWords(textBefore, 16)
+                if (llmRaw.isEmpty()) {
+                    ngramNextWords
+                } else {
+                    val fusedScores = LinkedHashMap<String, Float>()
+                    for ((rawWord, logProb) in llmRaw) {
+                        val lowerKey = PersonalLanguageModel.normalizeApostrophe(rawWord).lowercase(locale)
+                        if (suppressed.contains(lowerKey)) continue
+                        val canonical = engine.canonicalWord(lowerKey)
+                            ?: if (engine.containsExact(rawWord)) rawWord else continue
+                        val llmBoost = (logProb + 10f).coerceIn(0f, 10f)
+                        val personalBoost = personalModel.getContextBoost(prevWord, canonical, prevPrevWord)
+                        val score = llmBoost * 0.65f + personalBoost * 1.15f
+                        val existing = fusedScores[canonical]
+                        if (existing == null || score > existing) {
+                            fusedScores[canonical] = score
+                        }
+                    }
+                    // Blend strong personal/bundled n-gram next-word habits so personal style stays respected
+                    for ((rank, w) in ngramNextWords.withIndex()) {
+                        val personalBoost = personalModel.getContextBoost(prevWord, w, prevPrevWord)
+                        val ngramFallbackScore = personalBoost * 1.15f + (2.2f - rank * 0.35f)
+                        val existing = fusedScores[w]
+                        if (existing == null || ngramFallbackScore > existing) {
+                            fusedScores[w] = ngramFallbackScore
+                        }
+                    }
+                    fusedScores.entries
+                        .sortedByDescending { it.value }
+                        .take(maxNext)
+                        .map { it.key }
+                }
+            } else {
+                if (engineMode == PredictionEngineMode.SHADOW_AB && llmPredictor.isReady) {
+                    llmPredictor.precomputeContextAsync(textBefore)
+                }
+                ngramNextWords
+            }
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
             InferenceDiagnostics.recordTapTrace(
                 TapQueryTrace(
@@ -723,5 +838,6 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         wordListByLanguage.withLock { it.clear() }
         engineByLanguage.withLock { it.clear() }
         localeByLanguage.withLock { it.clear() }
+        llmPredictor.shutdown()
     }
 }

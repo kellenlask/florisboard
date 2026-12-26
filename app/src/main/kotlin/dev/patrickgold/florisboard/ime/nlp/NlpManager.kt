@@ -17,6 +17,7 @@
 package dev.patrickgold.florisboard.ime.nlp
 
 import android.content.Context
+import android.net.Uri
 import android.os.SystemClock
 import android.util.LruCache
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
@@ -26,6 +27,7 @@ import dev.patrickgold.florisboard.ime.clipboard.provider.ItemType
 import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.media.emoji.EmojiSuggestionProvider
 import dev.patrickgold.florisboard.ime.nlp.latin.LatinLanguageProvider
+import dev.patrickgold.florisboard.ime.nlp.latin.LlmStatus
 import dev.patrickgold.florisboard.inferFlorisApplication
 import dev.patrickgold.florisboard.lib.util.NetworkUtils
 import dev.patrickgold.florisboard.subtypeManager
@@ -34,6 +36,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -44,6 +47,7 @@ import org.florisboard.lib.kotlin.guardedByLock
 import org.florisboard.lib.kotlin.collectLatestIn
 import org.k3lp.runtime.K3Content
 import org.k3lp.runtime.K3TextRange
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.properties.Delegates
@@ -106,6 +110,18 @@ class NlpManager(context: Context) {
         }
         subtypeManager.activeSubtypeFlow.collectLatestIn(scope) { subtype ->
             preload(subtype)
+        }
+        prefs.llm.engineMode.asFlow().collectLatestIn(scope) {
+            latinLanguageProvider.syncLlmWithPreferences(subtypeManager.activeSubtype)
+        }
+        prefs.llm.modelChoice.asFlow().collectLatestIn(scope) {
+            latinLanguageProvider.syncLlmWithPreferences(subtypeManager.activeSubtype)
+        }
+        prefs.llm.personalStylePriming.asFlow().collectLatestIn(scope) {
+            latinLanguageProvider.syncLlmWithPreferences(subtypeManager.activeSubtype)
+        }
+        prefs.llm.threadCount.asFlow().collectLatestIn(scope) {
+            latinLanguageProvider.syncLlmWithPreferences(subtypeManager.activeSubtype)
         }
     }
 
@@ -362,6 +378,33 @@ class NlpManager(context: Context) {
     suspend fun resetPersonalModel(subtype: Subtype) = latinLanguageProvider.resetPersonalModel(subtype)
 
     suspend fun exportPersonalModelJson(subtype: Subtype): String = latinLanguageProvider.exportPersonalModelJson(subtype)
+
+    val llmStatusFlow: StateFlow<LlmStatus>
+        get() = latinLanguageProvider.llmStatusFlow
+
+    fun syncLlmWithPreferences() {
+        latinLanguageProvider.syncLlmWithPreferences(subtypeManager.activeSubtype)
+    }
+
+    suspend fun importCustomLlmModel(uri: Uri, displayName: String): Result<File> {
+        return latinLanguageProvider.importCustomLlmModel(uri, displayName)
+    }
+
+    fun precomputeLlmContext(textBefore: String) {
+        latinLanguageProvider.precomputeLlmContext(textBefore)
+    }
+
+    fun scoreLlmCandidatesIfWarm(textBefore: String, candidates: Array<String>): FloatArray? {
+        return latinLanguageProvider.scoreLlmCandidatesIfWarm(textBefore, candidates)
+    }
+
+    fun runShadowLlmGlideComparison(
+        textBefore: String,
+        topTraces: List<ScoredCandidateTrace>,
+        llmWeight: Float,
+    ) {
+        latinLanguageProvider.runShadowLlmGlideComparison(textBefore, topTraces, llmWeight)
+    }
 
     private fun assembleCandidates() {
         runBlocking {

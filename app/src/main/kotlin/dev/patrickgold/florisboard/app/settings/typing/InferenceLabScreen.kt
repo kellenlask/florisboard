@@ -19,7 +19,11 @@ package dev.patrickgold.florisboard.app.settings.typing
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +34,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.AlertDialog
@@ -63,13 +69,19 @@ import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
 import dev.patrickgold.florisboard.app.components.SegmentedListColumn
 import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
+import dev.patrickgold.florisboard.ime.nlp.latin.LlmModelChoice
+import dev.patrickgold.florisboard.ime.nlp.latin.LlmStatus
 import dev.patrickgold.florisboard.ime.nlp.latin.PersonalLanguageModel
+import dev.patrickgold.florisboard.ime.nlp.latin.PredictionEngineMode
 import dev.patrickgold.florisboard.nlpManager
 import dev.patrickgold.florisboard.subtypeManager
+import dev.patrickgold.jetpref.datastore.model.collectAsState
 import dev.patrickgold.jetpref.datastore.ui.DialogSliderPreference
 import dev.patrickgold.jetpref.datastore.ui.ExperimentalJetPrefDatastoreUi
+import dev.patrickgold.jetpref.datastore.ui.ListPreference
 import dev.patrickgold.jetpref.datastore.ui.Preference
 import dev.patrickgold.jetpref.datastore.ui.SwitchPreference
+import dev.patrickgold.jetpref.datastore.ui.listPrefEntries
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalJetPrefDatastoreUi::class)
@@ -83,11 +95,36 @@ fun InferenceLabScreen() {
 
     val activeSubtype by subtypeManager.activeSubtypeFlow.collectAsState()
     val sessionStats by InferenceDiagnostics.statsFlow.collectAsState()
+    val llmStatus by nlpManager.llmStatusFlow.collectAsState()
+    val engineMode by prefs.llm.engineMode.collectAsState()
+    val customModelName by prefs.llm.customModelName.collectAsState()
     var lmStats by remember { mutableStateOf<PersonalLanguageModel.StatsSnapshot?>(null) }
     var dictSize by remember { mutableIntStateOf(0) }
     var suppressedCount by remember { mutableIntStateOf(0) }
     var refreshTrigger by remember { mutableIntStateOf(0) }
     var confirmResetLm by remember { mutableStateOf(false) }
+
+    val customModelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val displayName = resolveDisplayName(context, uri)
+        if (!displayName.endsWith(".gguf", ignoreCase = true)) {
+            Toast.makeText(
+                context,
+                "Selected file ($displayName) doesn't end in .gguf — attempting import anyway",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+        scope.launch {
+            val result = nlpManager.importCustomLlmModel(uri, displayName)
+            result.onSuccess {
+                Toast.makeText(context, "Imported $displayName", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Import failed: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     LaunchedEffect(activeSubtype, refreshTrigger, sessionStats.totalGlideCommits, sessionStats.totalTapQueries) {
         lmStats = nlpManager.snapshotPersonalStats(activeSubtype, topLimit = 12)
@@ -132,7 +169,140 @@ fun InferenceLabScreen() {
         previewFieldVisible = true,
     ) { contentPadding ->
         ScrollableScreenColumn(contentPadding) {
-            // 1. Live Session Performance Card
+            // 1. On-Device LLM Prediction Engine & A/B Feature Flag
+            SegmentedListColumn(title = "On-Device LLM Engine (A/B Prototype)") {
+                val count = 7
+                val statusText = when (val s = llmStatus) {
+                    is LlmStatus.Unloaded -> "Unloaded (0 MB RAM · N-gram baseline active)"
+                    is LlmStatus.Preparing -> s.message
+                    is LlmStatus.Ready -> "Ready · ${s.modelLabel} (loaded in ${"%.0f".format(s.loadMs)} ms)"
+                    is LlmStatus.Error -> "Error: ${s.message}"
+                }
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    icon = Icons.Default.Memory,
+                    title = "Engine status",
+                    summary = statusText,
+                    onClick = { nlpManager.syncLlmWithPreferences() },
+                )
+                ListPreference(
+                    prefs.llm.engineMode,
+                    shapes = ListItemDefaults.segmentedShapes(1, count),
+                    title = "Prediction engine mode",
+                    entries = listPrefEntries {
+                        entry(
+                            key = PredictionEngineMode.NGRAM_ONLY,
+                            label = "N-Gram Only (Baseline)",
+                            description = "Fast personal + bundled bigrams/trigrams only",
+                        )
+                        entry(
+                            key = PredictionEngineMode.LLM_HYBRID,
+                            label = "LLM + Personal LM (Hybrid)",
+                            description = "Re-rank top-24 glide candidates & next-word predictions with on-device LLM",
+                        )
+                        entry(
+                            key = PredictionEngineMode.SHADOW_AB,
+                            label = "Shadow A/B Compare",
+                            description = "Commit N-gram baseline while running LLM silently in background to compare",
+                        )
+                    },
+                )
+                ListPreference(
+                    prefs.llm.modelChoice,
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    title = "Active GGUF model",
+                    entries = listPrefEntries {
+                        entry(
+                            key = LlmModelChoice.SMOLLM2_135M,
+                            label = LlmModelChoice.SMOLLM2_135M.displayName,
+                        )
+                        entry(
+                            key = LlmModelChoice.SMOLLM2_360M,
+                            label = LlmModelChoice.SMOLLM2_360M.displayName,
+                        )
+                        entry(
+                            key = LlmModelChoice.QWEN25_05B,
+                            label = LlmModelChoice.QWEN25_05B.displayName,
+                        )
+                        entry(
+                            key = LlmModelChoice.CUSTOM,
+                            label = if (customModelName.isNotBlank()) {
+                                "Custom ($customModelName)"
+                            } else {
+                                LlmModelChoice.CUSTOM.displayName
+                            },
+                        )
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    icon = Icons.Default.FileOpen,
+                    title = "Load custom .gguf model",
+                    summary = if (customModelName.isNotBlank()) {
+                        "Loaded: $customModelName · Tap to pick another .gguf file"
+                    } else {
+                        "Import any local llama.cpp-compatible base .gguf file from storage"
+                    },
+                    onClick = { customModelPicker.launch(arrayOf("*/*")) },
+                )
+                DialogSliderPreference(
+                    prefs.llm.glideWeightPercent,
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    title = "LLM glide re-rank weight",
+                    valueLabel = { "${"%.2f".format(it / 100f)} (default 0.45)" },
+                    min = 0,
+                    max = 150,
+                    stepIncrement = 5,
+                )
+                SwitchPreference(
+                    prefs.llm.personalStylePriming,
+                    shapes = ListItemDefaults.segmentedShapes(5, count),
+                    title = "Personal style KV-prefix priming",
+                    summary = "Prime the LLM's cached prefix with your top personal vocabulary words",
+                )
+                DialogSliderPreference(
+                    prefs.llm.threadCount,
+                    shapes = ListItemDefaults.segmentedShapes(6, count),
+                    title = "LLM CPU threads",
+                    valueLabel = { "$it threads (default 4)" },
+                    min = 1,
+                    max = 6,
+                    stepIncrement = 1,
+                )
+            }
+
+            if (engineMode != PredictionEngineMode.NGRAM_ONLY ||
+                sessionStats.shadowTotal > 0 ||
+                sessionStats.recentLlmEvalLatenciesMs.isNotEmpty()
+            ) {
+                StatsCard(title = "LLM & Shadow A/B Telemetry") {
+                    StatRow(
+                        "LLM incremental eval (avg / p95)",
+                        if (sessionStats.recentLlmEvalLatenciesMs.isEmpty()) "—"
+                        else "${"%.1f".format(sessionStats.avgLlmEvalMs)} ms / ${"%.1f".format(sessionStats.p95LlmEvalMs)} ms",
+                    )
+                    val agreementStr = sessionStats.shadowAgreementPct?.let {
+                        "${"%.1f".format(it)}% (${sessionStats.shadowAgreed}/${sessionStats.shadowTotal})"
+                    } ?: "—"
+                    StatRow("Shadow A/B Top-1 agreement", agreementStr)
+                    if (sessionStats.recentShadowDisagreements.isNotEmpty()) {
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                        Text("Recent Shadow A/B Disagreements", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        Spacer(Modifier.height(2.dp))
+                        for (entry in sessionStats.recentShadowDisagreements.take(8)) {
+                            val ctxLabel = if (entry.context.isNotEmpty()) "[…${entry.context}] " else ""
+                            Text(
+                                text = "${ctxLabel}N-gram: ${entry.ngramTop1}  vs  LLM: ${entry.llmTop1}  (${"%.1f".format(entry.llmEvalMs)}ms)",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Live Session Performance Card
             StatsCard(title = "Session Performance (Live)") {
                 val retentionStr = sessionStats.glideRetentionRatePct?.let { "${"%.1f".format(it)}%" } ?: "—"
                 StatRow("Glide Top-1 retention", retentionStr)
@@ -380,27 +550,28 @@ private fun GlideTraceDetails(trace: GlideSwipeTrace) {
     )
     Spacer(Modifier.height(6.dp))
     Text(
-        text = "WORD          TOT   GEOM   TURN   FREQ    LM   ACRO",
+        text = "WORD        TOT  GEOM  TURN  FREQ   LM   LLM  ACRO",
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.Bold,
-        fontSize = 10.sp,
+        fontSize = 9.5.sp,
     )
     for (c in trace.topCandidates) {
-        val wordCol = c.word.take(12).padEnd(12)
+        val wordCol = c.word.take(10).padEnd(10)
         val line = String.format(
-            "%s %+5.2f  %+5.2f  %+5.2f  %+5.2f %+5.2f  %5.2f",
+            "%s %+5.1f %+5.1f %+5.1f %+5.1f %+4.1f %+5.1f %5.1f",
             wordCol,
             c.totalScore,
             c.geometryTerm,
             c.turnTerm,
             c.freqTerm,
             c.lmBoostTerm,
+            c.llmBoostTerm,
             -c.acronymPenalty,
         )
         Text(
             text = line,
             fontFamily = FontFamily.Monospace,
-            fontSize = 10.5.sp,
+            fontSize = 10.sp,
             lineHeight = 14.sp,
         )
     }
@@ -464,4 +635,17 @@ private fun StatRow(label: String, value: String) {
             fontWeight = FontWeight.Medium,
         )
     }
+}
+
+private fun resolveDisplayName(context: Context, uri: Uri): String {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) {
+                val name = cursor.getString(idx)
+                if (!name.isNullOrBlank()) return name
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "custom.gguf" } ?: "custom.gguf"
 }

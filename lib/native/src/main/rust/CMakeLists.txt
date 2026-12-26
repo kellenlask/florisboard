@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(florisboard)
+project(florisboard LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if(CMAKE_HOST_WIN32)
     set(USER_HOME "$ENV{USERPROFILE}")
@@ -58,3 +60,33 @@ add_dependencies(fl_native fl_native_rust_build)
 target_link_libraries(fl_native
     android log -Wl,--whole-archive -Wl,--allow-multiple-definition -Wl,--build-id=none ${FL_NATIVE_RUST_PATH}
 )
+
+### KBoard On-Device LLM (llama.cpp JNI) ###
+
+set(LLAMA_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../third_party/llama.cpp")
+if(EXISTS "${LLAMA_CPP_DIR}/CMakeLists.txt")
+    set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+    set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+    set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+
+    add_subdirectory("${LLAMA_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
+
+    add_library(kboard_llm SHARED
+        "${CMAKE_CURRENT_SOURCE_DIR}/../cpp/kboard_llm_jni.cpp"
+    )
+    target_compile_options(kboard_llm PRIVATE -O3 -fvisibility=hidden)
+    target_link_libraries(kboard_llm PRIVATE llama ggml android log)
+else()
+    message(WARNING "llama.cpp not found at ${LLAMA_CPP_DIR}; building stub kboard_llm")
+    add_library(kboard_llm SHARED
+        "${CMAKE_CURRENT_SOURCE_DIR}/../cpp/kboard_llm_stub.cpp"
+    )
+    target_link_libraries(kboard_llm PRIVATE android log)
+endif()

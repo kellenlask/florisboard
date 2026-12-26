@@ -1,0 +1,153 @@
+package dev.patrickgold.florisboard.ime.text.gestures
+
+import dev.patrickgold.florisboard.ime.core.Subtype
+import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
+import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
+import dev.patrickgold.florisboard.ime.nlp.ScoredCandidateTrace
+import dev.patrickgold.florisboard.ime.nlp.ShadowAbEntry
+import io.kotest.core.spec.style.FunSpec
+import io.kotest.matchers.floats.shouldBeGreaterThan
+import io.kotest.matchers.shouldBe
+
+class LlmHybridGlideTest : FunSpec({
+    fun buildQwertyKeys(): List<GlideKey> {
+        val rows = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
+        val rowOffsets = listOf(0f, 0.5f, 1.5f)
+        val keyW = 100f
+        val keyH = 120f
+        return buildList {
+            for ((rIdx, row) in rows.withIndex()) {
+                for ((cIdx, ch) in row.withIndex()) {
+                    add(
+                        GlideKey(
+                            code = ch.code,
+                            centerX = (cIdx + rowOffsets[rIdx] + 0.5f) * keyW,
+                            centerY = (rIdx + 0.5f) * keyH,
+                            width = keyW,
+                            height = keyH,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun feedWordPath(classifier: StatisticalGlideTypingClassifier, keys: List<GlideKey>, word: String) {
+        val byCode = keys.associateBy { it.code }
+        val pts = word.mapNotNull { byCode[it.code] }
+        for (i in pts.indices) {
+            val a = pts[i]
+            classifier.addGesturePoint(a.centerX, a.centerY, force = i == 0 || i == pts.lastIndex)
+            if (i + 1 < pts.size) {
+                val b = pts[i + 1]
+                for (step in 1..4) {
+                    val t = step / 5f
+                    classifier.addGesturePoint(
+                        a.centerX + (b.centerX - a.centerX) * t,
+                        a.centerY + (b.centerY - a.centerY) * t,
+                        force = false,
+                    )
+                }
+            }
+        }
+    }
+
+    test("LLM hybrid scorer re-ranks geometrically close candidates and populates llmBoostTerm") {
+        val keys = buildQwertyKeys()
+        val vocab = listOf("well", "we'll", "wall", "will")
+        val freqs = mapOf("well" to 235.0 / 255.0, "we'll" to 215.0 / 255.0, "wall" to 190.0 / 255.0, "will" to 225.0 / 255.0)
+        var capturedTrace: GlideSwipeTrace? = null
+        var llmWeight = 0.0f
+
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { vocab },
+            frequencyProvider = { _, w -> freqs[w] ?: 0.5 },
+            weightsProvider = { StatisticalGlideTypingClassifier.ScoringWeights(llmWeight = llmWeight) },
+            traceListener = { capturedTrace = it },
+            llmTopCandidateScorer = { ctx, candidates ->
+                FloatArray(candidates.size) { i ->
+                    when {
+                        ctx.contains("I think") && candidates[i] == "we'll" -> 9.0f
+                        ctx.contains("I think") && candidates[i] == "well" -> 1.0f
+                        else -> 0f
+                    }
+                }
+            },
+        )
+        classifier.setLayout(keys, Subtype.DEFAULT)
+
+        // Baseline (llmWeight = 0): "well" and "we'll" share an identical QWERTY path, so higher-freq "well" wins
+        feedWordPath(classifier, keys, "well")
+        val baseline = classifier.getSuggestions(
+            maxSuggestionCount = 4,
+            gestureCompleted = true,
+            previousWord = "think",
+            contextText = "I think ",
+        )
+        baseline.first() shouldBe "well"
+        capturedTrace!!.topCandidates.first().llmBoostTerm shouldBe 0f
+
+        // LLM Hybrid (llmWeight = 0.50): context "I think " flips top-1 to "we'll"
+        llmWeight = 0.50f
+        val hybrid = classifier.getSuggestions(
+            maxSuggestionCount = 4,
+            gestureCompleted = true,
+            previousWord = "think",
+            contextText = "I think ",
+        )
+        hybrid.first() shouldBe "we'll"
+        val traceAfter = requireNotNull(capturedTrace)
+        traceAfter.topCandidates.first().word shouldBe "we'll"
+        traceAfter.topCandidates.first().llmBoostTerm shouldBeGreaterThan 4.0f
+    }
+
+    test("Shadow A/B callback runs on commit with top candidate traces, not on preview") {
+        val keys = buildQwertyKeys()
+        val vocab = listOf("from", "form", "firm")
+        var shadowCalls = 0
+        var lastShadowTraces: List<ScoredCandidateTrace> = emptyList()
+
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { vocab },
+            frequencyProvider = { _, _ -> 200.0 / 255.0 },
+            shadowComparisonCallback = { _, traces, _ ->
+                shadowCalls++
+                lastShadowTraces = traces
+            },
+        )
+        classifier.setLayout(keys, Subtype.DEFAULT)
+        feedWordPath(classifier, keys, "from")
+
+        classifier.getSuggestions(3, gestureCompleted = false, previousWord = "the", contextText = "fill out the ")
+        shadowCalls shouldBe 0
+
+        classifier.getSuggestions(3, gestureCompleted = true, previousWord = "the", contextText = "fill out the ")
+        shadowCalls shouldBe 1
+        lastShadowTraces.size shouldBe 3
+    }
+
+    test("InferenceDiagnostics tracks LLM eval latencies and Shadow A/B agreement stats") {
+        InferenceDiagnostics.resetSessionStats()
+        InferenceDiagnostics.recordLlmEvalLatency(12.0f)
+        InferenceDiagnostics.recordLlmEvalLatency(24.0f)
+        InferenceDiagnostics.recordShadowAb(
+            ShadowAbEntry(1L, "fill out the", ngramTop1 = "from", llmTop1 = "form", agreed = false, llmEvalMs = 15.0f)
+        )
+        InferenceDiagnostics.recordShadowAb(
+            ShadowAbEntry(2L, "on my", ngramTop1 = "way", llmTop1 = "way", agreed = true, llmEvalMs = 11.0f)
+        )
+        InferenceDiagnostics.recordShadowAb(
+            ShadowAbEntry(3L, "see you", ngramTop1 = "soon", llmTop1 = "soon", agreed = true, llmEvalMs = 10.0f)
+        )
+
+        val snap = InferenceDiagnostics.statsFlow.value
+        snap.shadowTotal shouldBe 3
+        snap.shadowAgreed shouldBe 2
+        snap.shadowAgreementPct!! shouldBeGreaterThan 66.0f
+        snap.recentShadowDisagreements.size shouldBe 1
+        snap.recentShadowDisagreements.first().llmTop1 shouldBe "form"
+        snap.avgLlmEvalMs shouldBe 18.0f
+
+        InferenceDiagnostics.resetSessionStats()
+    }
+})

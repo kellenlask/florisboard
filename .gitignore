@@ -65,3 +65,7 @@ debug/
 target/
 **/*.rs.bk
 *.pdb
+
+# Local LLM runtime & bundled GGUF model weights (too large for git)
+lib/native/third_party/
+app/src/main/assets/models/*.gguf

@@ -58,6 +58,8 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     private var lastSubtype: Subtype? = null
     private var previewJob: Job? = null
     private var lastTime = System.currentTimeMillis()
+    @Volatile
+    private var llmPrecomputedForSwipe = false
 
     // Lightweight synchronized point buffer: avoids launching a coroutine per 120-240Hz touch sample
     // and guarantees strict FIFO point ordering across preview refreshes and lift-off.
@@ -128,6 +130,7 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
 
     override fun onGlideComplete(data: GlideTypingGesture.Detector.PointerData) {
         previewJob?.cancel()
+        llmPrecomputedForSwipe = false
         val finalBatch = takePendingBatch()
         val maxSuggestions = prefs.suggestion.maxSuggestionCount.get().coerceIn(3, 8)
         updateSuggestionsAsync(maxSuggestions, commit = true, batch = finalBatch) {
@@ -137,6 +140,7 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
 
     override fun onGlideCancelled() {
         previewJob?.cancel()
+        llmPrecomputedForSwipe = false
         clearPendingPoints()
         scope.launch {
             classifierMutex.withLock {
@@ -146,6 +150,10 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     }
 
     override fun onGlideAddPoint(point: GlideTypingGesture.Detector.Position) {
+        if (!llmPrecomputedForSwipe) {
+            llmPrecomputedForSwipe = true
+            nlpManager.precomputeLlmContext(imeController.snapshotState().content.surroundingText.textBefore)
+        }
         appendPendingPoint(point.x, point.y, force = false)
 
         val time = System.currentTimeMillis()
@@ -238,9 +246,8 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
         batch: PointBatch?,
         callback: (Boolean) -> Unit,
     ): Job {
-        val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsForGlide(
-            imeController.snapshotState().content.surroundingText.textBefore
-        )
+        val textBefore = imeController.snapshotState().content.surroundingText.textBefore
+        val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsForGlide(textBefore)
         return scope.launch(Dispatchers.Default) {
             val suggestions = classifierMutex.withLock {
                 // On preview (commit=false), drain pending points inside the lock so cancellation
@@ -256,7 +263,13 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
                     callback.invoke(false)
                     return@launch
                 }
-                glideTypingClassifier.getSuggestions(MAX_SUGGESTION_COUNT, commit, prevWord, prevPrevWord).also {
+                glideTypingClassifier.getSuggestions(
+                    maxSuggestionCount = MAX_SUGGESTION_COUNT,
+                    gestureCompleted = commit,
+                    previousWord = prevWord,
+                    prevPrevWord = prevPrevWord,
+                    contextText = textBefore,
+                ).also {
                     callback.invoke(true)
                 }
             }

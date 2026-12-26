@@ -85,4 +85,36 @@ class WordSuggestionEngineTest : FunSpec({
         updatedEngine.suggest("kell", 5).first().word shouldBe "Kellen"
         updatedEngine.suggest("kelen", 5).map { it.word } shouldContain "Kellen"
     }
+
+    test("Proper nouns have canonical capitalization only and demoted acronyms remain tap-suggestible") {
+        val raw = File("src/main/assets/ime/dict/data.json").readText()
+        val dict = Json.decodeFromString(serializer, raw)
+        val engine = WordSuggestionEngine(dict, Locale.ENGLISH)
+
+        // Proper nouns exist only in capitalized form (no duplicate lowercase entries)
+        dict.containsKey("Mississippi") shouldBe true
+        dict.containsKey("mississippi") shouldBe false
+        dict.containsKey("Monday") shouldBe true
+        dict.containsKey("monday") shouldBe false
+        dict.containsKey("January") shouldBe true
+        dict.containsKey("january") shouldBe false
+        dict.containsKey("English") shouldBe true
+        dict.containsKey("english") shouldBe false
+
+        // Ambiguous common/proper words stay lowercase
+        dict.containsKey("may") shouldBe true
+        dict.containsKey("apple") shouldBe true
+
+        // Typing lowercase proper noun or acronym suggests canonical capitalized form
+        engine.suggest("mississippi", 5).first().word shouldBe "Mississippi"
+        engine.suggest("monday", 5).first().word shouldBe "Monday"
+        engine.suggest("pdf", 5).first().word shouldBe "PDF"
+        engine.suggest("abs", 5).first().word shouldBe "ABS"
+
+        // Zero case duplicates anywhere in data.json
+        val lowerSet = HashSet<String>(dict.size * 2)
+        for (w in dict.keys) {
+            lowerSet.add(w.lowercase(Locale.ENGLISH)) shouldBe true
+        }
+    }
 })

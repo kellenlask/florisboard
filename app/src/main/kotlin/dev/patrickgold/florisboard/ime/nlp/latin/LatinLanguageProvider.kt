@@ -27,10 +27,12 @@ import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.dictionary.DictionaryManager
 import dev.patrickgold.florisboard.ime.dictionary.UserDictionaryEntry
 import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.SpellingProvider
 import dev.patrickgold.florisboard.ime.nlp.SpellingResult
 import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.SuggestionProvider
+import dev.patrickgold.florisboard.ime.nlp.TapQueryTrace
 import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
 import dev.patrickgold.florisboard.lib.devtools.flogDebug
 import dev.patrickgold.florisboard.lib.devtools.flogError
@@ -232,7 +234,6 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         precedingWords: List<String>,
         followingWords: List<String>,
         maxSuggestionCount: Int,
-        allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean,
     ): SpellingResult {
         val dict = ensureLanguageLoaded(subtype)
@@ -253,19 +254,21 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         subtype: Subtype,
         content: K3Content,
         maxCandidateCount: Int,
-        allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean,
     ): List<SuggestionCandidate> {
+        val startNs = System.nanoTime()
         val lang = langCodeFor(subtype)
         val locale = subtype.primaryLocale.base
         ensureLanguageLoaded(subtype)
         val engine = engineByLanguage.withLock { it[lang] } ?: return emptyList()
         val personalModel = getOrCreatePersonalModel(lang, locale)
+        personalModel.useBundledModel = prefs.suggestion.bundledNgramsEnabled.get()
         val textBefore = content.surroundingText.textBefore
 
         val composingWord = extractActiveWord(content)
         if (composingWord.isNullOrEmpty()) {
             // Next-word predictions when cursor is right after a space following a word
+            if (!prefs.suggestion.nextWordPredictionsEnabled.get()) return emptyList()
             if (content.selection.isNotCollapsed()) return emptyList()
             if (textBefore.isEmpty() || !textBefore.last().isWhitespace() || textBefore.last() == '\n') {
                 return emptyList()
@@ -284,6 +287,18 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                     }
                 },
                 prevPrevWord = prevPrevWord,
+            )
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+            InferenceDiagnostics.recordTapTrace(
+                TapQueryTrace(
+                    timestampMs = System.currentTimeMillis(),
+                    input = "",
+                    prevPrevWord = prevPrevWord,
+                    prevWord = prevWord,
+                    isNextWordMode = true,
+                    inferenceTimeMs = elapsedMs,
+                    topResults = nextWords,
+                )
             )
             return nextWords.map { word ->
                 WordSuggestionCandidate(
@@ -356,6 +371,18 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             candidates.add(0, addCandidate)
         }
 
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+        InferenceDiagnostics.recordTapTrace(
+            TapQueryTrace(
+                timestampMs = System.currentTimeMillis(),
+                input = composingWord,
+                prevPrevWord = prevPrevWord,
+                prevWord = prevWord,
+                isNextWordMode = false,
+                inferenceTimeMs = elapsedMs,
+                topResults = candidates.take(5).map { it.text.toString() },
+            )
+        )
         return candidates
     }
 
@@ -588,6 +615,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     ): Float {
         val lang = langCodeFor(subtype)
         val model = personalModelByLanguage[lang] ?: return 0f
+        model.useBundledModel = prefs.suggestion.bundledNgramsEnabled.get()
         return model.getContextBoost(previousWord, word, prevPrevWord)
     }
 
@@ -599,7 +627,52 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     ): Float {
         val lang = langCodeFor(subtype)
         val model = personalModelByLanguage[lang] ?: getOrCreatePersonalModel(lang, subtype.primaryLocale.base)
+        model.useBundledModel = prefs.suggestion.bundledNgramsEnabled.get()
         return model.getContextBoost(previousWord, word, prevPrevWord)
+    }
+
+    fun getDictionarySizeSync(subtype: Subtype): Int {
+        val lang = langCodeFor(subtype)
+        return wordFreqSnapshotByLanguage[lang]?.size ?: 0
+    }
+
+    fun getSuppressedWordsList(): List<String> {
+        return getSuppressedWordsSet().sorted()
+    }
+
+    suspend fun restoreSuppressedWord(word: String) = withContext(Dispatchers.IO) {
+        val lower = word.trim().lowercase(Locale.ROOT)
+        if (lower.isEmpty()) return@withContext
+        val suppressed = getSuppressedWordsSet()
+        if (!suppressed.contains(lower)) return@withContext
+        saveSuppressedWordsSet(suppressed - lower)
+        // Force reload of cached dictionaries so the restored bundled word reappears immediately
+        wordDataByLanguage.withLock { it.clear() }
+        wordListByLanguage.withLock { it.clear() }
+        engineByLanguage.withLock { it.clear() }
+        wordFreqSnapshotByLanguage.clear()
+        tryOrNull { glideTypingManager.refreshDictionary() }
+    }
+
+    suspend fun snapshotPersonalStats(subtype: Subtype, topLimit: Int = 15): PersonalLanguageModel.StatsSnapshot {
+        ensureLanguageLoaded(subtype)
+        val lang = langCodeFor(subtype)
+        val model = getOrCreatePersonalModel(lang, subtype.primaryLocale.base)
+        return model.snapshotStats(topLimit)
+    }
+
+    suspend fun resetPersonalModel(subtype: Subtype) = withContext(Dispatchers.IO) {
+        val lang = langCodeFor(subtype)
+        val model = getOrCreatePersonalModel(lang, subtype.primaryLocale.base)
+        model.clearAll()
+        tryOrNull { glideTypingManager.onLanguageModelUpdated() }
+    }
+
+    suspend fun exportPersonalModelJson(subtype: Subtype): String = withContext(Dispatchers.IO) {
+        ensureLanguageLoaded(subtype)
+        val lang = langCodeFor(subtype)
+        val model = getOrCreatePersonalModel(lang, subtype.primaryLocale.base)
+        model.exportJson()
     }
 
     override suspend fun recordWordCommitted(

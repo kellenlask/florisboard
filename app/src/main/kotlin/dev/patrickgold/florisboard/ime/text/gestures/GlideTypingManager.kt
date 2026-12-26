@@ -129,7 +129,8 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     override fun onGlideComplete(data: GlideTypingGesture.Detector.PointerData) {
         previewJob?.cancel()
         val finalBatch = takePendingBatch()
-        updateSuggestionsAsync(MAX_SUGGESTION_COUNT, commit = true, batch = finalBatch) {
+        val maxSuggestions = prefs.suggestion.maxSuggestionCount.get().coerceIn(3, 8)
+        updateSuggestionsAsync(maxSuggestions, commit = true, batch = finalBatch) {
             glideTypingClassifier.clear()
         }
     }

@@ -65,17 +65,19 @@ fun OtherScreen() {
     ) { contentPadding ->
         ScrollableScreenColumn(contentPadding) {
             SegmentedListColumn {
-                val count = 6
+                val showAppIconVisible = AndroidVersion.ATMOST_API28_P
+                val count = if (showAppIconVisible) 6 else 5
+                var idx = 0
                 ListPreference(
                     prefs.other.settingsTheme,
-                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    shapes = ListItemDefaults.segmentedShapes(idx++, count),
                     icon = Icons.Default.Palette,
                     title = stringRes(R.string.pref__other__settings_theme__label),
                     entries = enumDisplayEntriesOf(AppTheme::class),
                 )
                 ColorPickerPreference(
                     pref = prefs.other.accentColor,
-                    shapes = ListItemDefaults.segmentedShapes(1, count),
+                    shapes = ListItemDefaults.segmentedShapes(idx++, count),
                     title = stringRes(R.string.pref__other__settings_accent_color__label),
                     defaultValueLabel = stringRes(R.string.action__default),
                     icon = Icons.Default.FormatColorFill,
@@ -92,7 +94,7 @@ fun OtherScreen() {
                 )
                 ListPreference(
                     prefs.other.settingsLanguage,
-                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    shapes = ListItemDefaults.segmentedShapes(idx++, count),
                     icon = Icons.Default.Language,
                     title = stringRes(R.string.pref__other__settings_language__label),
                     entries = listPrefEntries {
@@ -120,25 +122,22 @@ fun OtherScreen() {
                         }
                     },
                 )
-                SwitchPreference(
-                    prefs.other.showAppIcon,
-                    shapes = ListItemDefaults.segmentedShapes(3, count),
-                    icon = Icons.Default.Preview,
-                    title = stringRes(R.string.pref__other__show_app_icon__label),
-                    summary = when {
-                        AndroidVersion.ATLEAST_API29_Q -> stringRes(R.string.pref__other__show_app_icon__summary_atleast_q)
-                        else -> null
-                    },
-                    enabledIf = { AndroidVersion.ATMOST_API28_P },
-                )
+                if (showAppIconVisible) {
+                    SwitchPreference(
+                        prefs.other.showAppIcon,
+                        shapes = ListItemDefaults.segmentedShapes(idx++, count),
+                        icon = Icons.Default.Preview,
+                        title = stringRes(R.string.pref__other__show_app_icon__label),
+                    )
+                }
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    shapes = ListItemDefaults.segmentedShapes(idx++, count),
                     icon = ImageVector.vectorResource(R.drawable.ic_keyboard_keys),
                     title = stringRes(R.string.physical_keyboard__title),
                     onClick = { navController.navigate(Routes.Settings.PhysicalKeyboard) },
                 )
                 Preference(
-                    shapes = ListItemDefaults.segmentedShapes(5, count),
+                    shapes = ListItemDefaults.segmentedShapes(idx, count),
                     icon = Icons.Default.Adb,
                     title = stringRes(R.string.devtools__title),
                     onClick = { navController.navigate(Routes.Devtools.Home) },

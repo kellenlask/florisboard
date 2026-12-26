@@ -58,7 +58,6 @@ class EmojiSuggestionProvider(private val context: Context) : SuggestionProvider
         subtype: Subtype,
         content: K3Content,
         maxCandidateCount: Int,
-        allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean
     ): List<SuggestionCandidate> {
         val preferredSkinTone = prefs.emoji.preferredSkinTone.get()

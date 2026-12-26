@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021-2025 The FlorisBoard Contributors
+ * Copyright (C) 2021-2026 The FlorisBoard Contributors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,146 +16,147 @@
 
 package dev.patrickgold.florisboard.app.settings.gestures
 
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.runtime.Composable
 import dev.patrickgold.florisboard.R
-import dev.patrickgold.florisboard.app.enumDisplayEntriesOf
+import dev.patrickgold.florisboard.app.FlorisPreferenceStore
+import dev.patrickgold.florisboard.app.LocalNavController
+import dev.patrickgold.florisboard.app.Routes
+import dev.patrickgold.florisboard.app.components.FlorisScreenNg
+import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
+import dev.patrickgold.florisboard.app.components.SegmentedListColumn
 import dev.patrickgold.florisboard.ime.text.gestures.SwipeAction
-import dev.patrickgold.florisboard.app.components.FlorisScreen
-import dev.patrickgold.jetpref.datastore.model.observeAsState
 import dev.patrickgold.jetpref.datastore.ui.DialogSliderPreference
 import dev.patrickgold.jetpref.datastore.ui.ExperimentalJetPrefDatastoreUi
 import dev.patrickgold.jetpref.datastore.ui.ListPreference
-import dev.patrickgold.jetpref.datastore.ui.PreferenceGroup
+import dev.patrickgold.jetpref.datastore.ui.Preference
 import dev.patrickgold.jetpref.datastore.ui.SwitchPreference
+import dev.patrickgold.jetpref.datastore.ui.listPrefEntries
 import org.florisboard.lib.compose.stringRes
 
 @OptIn(ExperimentalJetPrefDatastoreUi::class)
 @Composable
-fun GesturesScreen() = FlorisScreen {
-    title = stringRes(R.string.settings__gestures__title)
-    previewFieldVisible = true
+fun GesturesScreen() {
+    val prefs by FlorisPreferenceStore
+    val navController = LocalNavController.current
 
-    content {
-        PreferenceGroup(title = stringRes(R.string.pref__glide__title)) {
-            SwitchPreference(
-                prefs.glide.enabled,
-                title = stringRes(R.string.pref__glide__enabled__label),
-                summary = stringRes(R.string.pref__glide__enabled__summary),
-            )
-            SwitchPreference(
-                prefs.glide.showTrail,
-                title = stringRes(R.string.pref__glide__show_trail__label),
-                summary = stringRes(R.string.pref__glide__show_trail__summary),
-                enabledIf = { prefs.glide.enabled isEqualTo true },
-            )
-            DialogSliderPreference(
-                prefs.glide.trailDuration,
-                title = stringRes(R.string.pref__glide_trail_fade_duration),
-                valueLabel = { stringRes(R.string.unit__milliseconds__symbol, "v" to it) },
-                min = 0,
-                max = 500,
-                stepIncrement = 10,
-                enabledIf = { prefs.glide.enabled isEqualTo true && prefs.glide.showTrail isEqualTo true },
-            )
-            SwitchPreference(
-                prefs.glide.showPreview,
-                title = stringRes(R.string.pref__glide__show_preview),
-                enabledIf = { prefs.glide.enabled isEqualTo true },
-            )
-            DialogSliderPreference(
-                prefs.glide.previewRefreshDelay,
-                title = stringRes(R.string.pref__glide_preview_refresh_delay),
-                valueLabel = { stringRes(R.string.unit__milliseconds__symbol, "v" to it) },
-                min = 50,
-                max = 500,
-                stepIncrement = 25,
-                enabledIf = { prefs.glide.enabled isEqualTo true && prefs.glide.showPreview isEqualTo true },
-            )
-            SwitchPreference(
-                prefs.glide.immediateBackspaceDeletesWord,
-                title = stringRes(R.string.pref__glide__immediate_backspace_deletes_word__label),
-                summary = stringRes(R.string.pref__glide__immediate_backspace_deletes_word__summary),
-                enabledIf = { prefs.glide.enabled isEqualTo true },
-            )
-        }
+    FlorisScreenNg(
+        title = stringRes(R.string.settings__gestures__title),
+        previewFieldVisible = true,
+    ) { contentPadding ->
+        ScrollableScreenColumn(contentPadding) {
+            SegmentedListColumn(title = stringRes(R.string.pref__glide__title)) {
+                val count = 7
+                SwitchPreference(
+                    prefs.glide.enabled,
+                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    title = stringRes(R.string.pref__glide__enabled__label),
+                    summary = stringRes(R.string.pref__glide__enabled__summary),
+                )
+                DialogSliderPreference(
+                    prefs.glide.triggerKeyWidthPercent,
+                    shapes = ListItemDefaults.segmentedShapes(1, count),
+                    title = "Glide trigger distance",
+                    valueLabel = { "${"%.2f".format(it / 100f)}× key width" },
+                    min = 40,
+                    max = 120,
+                    stepIncrement = 4,
+                    enabledIf = { prefs.glide.enabled isEqualTo true },
+                )
+                SwitchPreference(
+                    prefs.glide.showTrail,
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    title = stringRes(R.string.pref__glide__show_trail__label),
+                    summary = stringRes(R.string.pref__glide__show_trail__summary),
+                    enabledIf = { prefs.glide.enabled isEqualTo true },
+                )
+                DialogSliderPreference(
+                    prefs.glide.trailDuration,
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    title = stringRes(R.string.pref__glide_trail_fade_duration),
+                    valueLabel = { stringRes(R.string.unit__milliseconds__symbol, "v" to it) },
+                    min = 0,
+                    max = 500,
+                    stepIncrement = 10,
+                    enabledIf = { prefs.glide.enabled isEqualTo true && prefs.glide.showTrail isEqualTo true },
+                )
+                SwitchPreference(
+                    prefs.glide.showPreview,
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    title = stringRes(R.string.pref__glide__show_preview),
+                    enabledIf = { prefs.glide.enabled isEqualTo true },
+                )
+                DialogSliderPreference(
+                    prefs.glide.previewRefreshDelay,
+                    shapes = ListItemDefaults.segmentedShapes(5, count),
+                    title = stringRes(R.string.pref__glide_preview_refresh_delay),
+                    valueLabel = { stringRes(R.string.unit__milliseconds__symbol, "v" to it) },
+                    min = 50,
+                    max = 500,
+                    stepIncrement = 25,
+                    enabledIf = { prefs.glide.enabled isEqualTo true && prefs.glide.showPreview isEqualTo true },
+                )
+                SwitchPreference(
+                    prefs.glide.immediateBackspaceDeletesWord,
+                    shapes = ListItemDefaults.segmentedShapes(6, count),
+                    title = stringRes(R.string.pref__glide__immediate_backspace_deletes_word__label),
+                    summary = "Deletes the last glide-typed word while keeping its preceding space",
+                    enabledIf = { prefs.glide.enabled isEqualTo true },
+                )
+            }
 
-        PreferenceGroup(title = stringRes(R.string.pref__gestures__general_title)) {
-            ListPreference(
-                prefs.gestures.swipeUp,
-                title = stringRes(R.string.pref__gestures__swipe_up__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-                enabledIf = { prefs.glide.enabled isEqualTo false },
-            )
-            ListPreference(
-                prefs.gestures.swipeDown,
-                title = stringRes(R.string.pref__gestures__swipe_down__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-                enabledIf = { prefs.glide.enabled isEqualTo false },
-            )
-            ListPreference(
-                prefs.gestures.swipeLeft,
-                title = stringRes(R.string.pref__gestures__swipe_left__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-                enabledIf = { prefs.glide.enabled isEqualTo false },
-            )
-            ListPreference(
-                prefs.gestures.swipeRight,
-                title = stringRes(R.string.pref__gestures__swipe_right__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-                enabledIf = { prefs.glide.enabled isEqualTo false },
-            )
-        }
+            SegmentedListColumn(title = "Spacebar Cursor Scrubbing") {
+                val count = 4
+                ListPreference(
+                    prefs.gestures.spaceBarSwipeLeft,
+                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    title = stringRes(R.string.pref__gestures__space_bar_swipe_left__label),
+                    entries = listPrefEntries {
+                        entry(key = SwipeAction.MOVE_CURSOR_LEFT, label = "Move cursor left")
+                        entry(key = SwipeAction.NO_ACTION, label = "Disabled")
+                    },
+                )
+                ListPreference(
+                    prefs.gestures.spaceBarSwipeRight,
+                    shapes = ListItemDefaults.segmentedShapes(1, count),
+                    title = stringRes(R.string.pref__gestures__space_bar_swipe_right__label),
+                    entries = listPrefEntries {
+                        entry(key = SwipeAction.MOVE_CURSOR_RIGHT, label = "Move cursor right")
+                        entry(key = SwipeAction.NO_ACTION, label = "Disabled")
+                    },
+                )
+                DialogSliderPreference(
+                    prefs.gestures.spaceBarScrubStepDp,
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    title = "Cursor scrub step distance",
+                    valueLabel = { "$it dp / char" },
+                    min = 6,
+                    max = 24,
+                    stepIncrement = 1,
+                )
+                DialogSliderPreference(
+                    prefs.gestures.spaceBarScrubDeadzoneDp,
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    title = "Cursor scrub activation deadzone",
+                    valueLabel = { "$it dp" },
+                    min = 8,
+                    max = 32,
+                    stepIncrement = 2,
+                )
+            }
 
-        PreferenceGroup(title = stringRes(R.string.pref__gestures__space_bar_title)) {
-            ListPreference(
-                prefs.gestures.spaceBarSwipeUp,
-                title = stringRes(R.string.pref__gestures__space_bar_swipe_up__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-            )
-            ListPreference(
-                prefs.gestures.spaceBarSwipeLeft,
-                title = stringRes(R.string.pref__gestures__space_bar_swipe_left__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-            )
-            ListPreference(
-                prefs.gestures.spaceBarSwipeRight,
-                title = stringRes(R.string.pref__gestures__space_bar_swipe_right__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-            )
-            ListPreference(
-                prefs.gestures.spaceBarLongPress,
-                title = stringRes(R.string.pref__gestures__space_bar_long_press__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "general"),
-            )
-        }
-
-        PreferenceGroup(title = stringRes(R.string.pref__gestures__other_title)) {
-            ListPreference(
-                prefs.gestures.deleteKeySwipeLeft,
-                title = stringRes(R.string.pref__gestures__delete_key_swipe_left__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "deleteSwipe"),
-            )
-            ListPreference(
-                prefs.gestures.deleteKeyLongPress,
-                title = stringRes(R.string.pref__gestures__delete_key_long_press__label),
-                entries = enumDisplayEntriesOf(SwipeAction::class, "deleteLongPress"),
-            )
-            DialogSliderPreference(
-                prefs.gestures.swipeVelocityThreshold,
-                title = stringRes(R.string.pref__gestures__swipe_velocity_threshold__label),
-                valueLabel = { stringRes(R.string.unit__display_pixel_per_seconds__symbol, "v" to it) },
-                min = 400,
-                max = 4000,
-                stepIncrement = 100,
-            )
-            DialogSliderPreference(
-                prefs.gestures.swipeDistanceThreshold,
-                title = stringRes(R.string.pref__gestures__swipe_distance_threshold__label),
-                valueLabel = { stringRes(R.string.unit__display_pixel__symbol, "v" to it) },
-                min = 12,
-                max = 72,
-                stepIncrement = 1,
-            )
+            SegmentedListColumn(title = "Advanced Tuning") {
+                val count = 1
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    icon = Icons.Default.Analytics,
+                    title = "Inference Lab & Live Stats",
+                    summary = "Tune classifier weights (frequency prior, n-grams, turns, acronyms) and view live swipe diagnostics",
+                    onClick = { navController.navigate(Routes.Settings.InferenceLab) },
+                )
+            }
         }
     }
 }

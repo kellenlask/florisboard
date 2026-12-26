@@ -155,18 +155,6 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
         )
     }
 
-    val correction = Correction()
-    inner class Correction {
-        val autoSpacePunctuation = boolean(
-            key = "correction__auto_space_punctuation",
-            default = false,
-        )
-        val doubleSpacePeriod = boolean(
-            key = "correction__double_space_period",
-            default = true,
-        )
-    }
-
     val devtools = Devtools()
     inner class Devtools {
         val enabled = boolean(
@@ -315,6 +303,14 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
             key = "gestures__space_bar_swipe_right",
             default = SwipeAction.MOVE_CURSOR_RIGHT,
         )
+        val spaceBarScrubStepDp = int(
+            key = "gestures__space_bar_scrub_step_dp",
+            default = 11,
+        )
+        val spaceBarScrubDeadzoneDp = int(
+            key = "gestures__space_bar_scrub_deadzone_dp",
+            default = 16,
+        )
         val spaceBarLongPress = enum(
             key = "gestures__space_bar_long_press",
             default = SwipeAction.SHOW_INPUT_METHOD_PICKER,
@@ -362,6 +358,31 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
         val immediateBackspaceDeletesWord = boolean(
             key = "glide__immediate_backspace_deletes_word",
             default = true,
+        )
+        val triggerKeyWidthPercent = int(
+            key = "glide__trigger_key_width_percent",
+            default = 72,
+        )
+        // Power-user inference weights (stored as integer percentages so sliders stay crisp)
+        val freqPriorWeightPercent = int(
+            key = "glide__freq_prior_weight_percent",
+            default = 420,
+        )
+        val contextBoostScalePercent = int(
+            key = "glide__context_boost_scale_percent",
+            default = 100,
+        )
+        val turnCoverageWeightPercent = int(
+            key = "glide__turn_coverage_weight_percent",
+            default = 80,
+        )
+        val acronymPenaltyPercent = int(
+            key = "glide__acronym_penalty_percent",
+            default = 240,
+        )
+        val showLiveDiagnosticsHud = boolean(
+            key = "glide__show_live_diagnostics_hud",
+            default = false,
         )
     }
 
@@ -641,9 +662,21 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
             key = "suggestion__display_mode",
             default = CandidatesDisplayMode.DYNAMIC_SCROLLABLE,
         )
-        val blockPossiblyOffensive = boolean(
-            key = "suggestion__block_possibly_offensive",
+        val personalLearningEnabled = boolean(
+            key = "suggestion__personal_learning_enabled",
             default = true,
+        )
+        val bundledNgramsEnabled = boolean(
+            key = "suggestion__bundled_ngrams_enabled",
+            default = true,
+        )
+        val nextWordPredictionsEnabled = boolean(
+            key = "suggestion__next_word_predictions_enabled",
+            default = true,
+        )
+        val maxSuggestionCount = int(
+            key = "suggestion__max_suggestion_count",
+            default = 8,
         )
         val incognitoMode = enum(
             key = "suggestion__incognito_mode",
@@ -703,6 +736,14 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
     inner class Typing {
         val autoCapitalization = boolean(
             key = "typing__auto_capitalization",
+            default = true,
+        )
+        val autoCapitalizeStandaloneI = boolean(
+            key = "typing__auto_capitalize_standalone_i",
+            default = true,
+        )
+        val autoCapitalizeStandaloneIInUri = boolean(
+            key = "typing__auto_capitalize_standalone_i_in_uri",
             default = true,
         )
         val rememberCapsLockState = boolean(

@@ -150,13 +150,14 @@ class PointerTracker(
     val spaceBarCursorRightEnabled: Boolean,
     val spaceBarScrubDeadzonePx: Float,
     val spaceBarScrubStepPx: Float,
+    val glideTriggerKeyWidthFactor: Float = DEFAULT_GLIDE_KEY_WIDTH_FACTOR,
 ) {
     private val spaceBarCursorEnabled: Boolean
         get() = spaceBarCursorLeftEnabled || spaceBarCursorRightEnabled
     companion object {
         private const val GLIDE_MAX_DETECT_TIME_MS = 500L
         private const val GLIDE_MIN_VELOCITY_PX_PER_MS = 0.08f
-        private const val GLIDE_KEY_WIDTH_FACTOR = 0.72f
+        private const val DEFAULT_GLIDE_KEY_WIDTH_FACTOR = 0.72f
         private const val MAX_TRAIL_POINTS = 256
     }
 
@@ -463,7 +464,7 @@ class PointerTracker(
                 val elapsedMs = (move.uptimeMillis - trackedPointer.down.uptimeMillis).coerceAtLeast(1L)
                 val velocityPxPerMs = distPx / elapsedMs
 
-                if (distPx > keyWidthPx * GLIDE_KEY_WIDTH_FACTOR &&
+                if (distPx > keyWidthPx * glideTriggerKeyWidthFactor &&
                     (elapsedMs <= GLIDE_MAX_DETECT_TIME_MS || velocityPxPerMs >= GLIDE_MIN_VELOCITY_PX_PER_MS)
                 ) {
                     // Transition from Output tap to Glide gesture
@@ -681,22 +682,29 @@ fun rememberPointerTracker(
     val glideTypingManager by context.glideTypingManager()
 
     val glideEnabled by prefs.glide.enabled.collectAsState()
+    val glideTriggerPercent by prefs.glide.triggerKeyWidthPercent.collectAsState()
     val showSimplePopups by prefs.keyboard.popupEnabled.collectAsState()
     val spaceBarSwipeLeft by prefs.gestures.spaceBarSwipeLeft.collectAsState()
     val spaceBarSwipeRight by prefs.gestures.spaceBarSwipeRight.collectAsState()
+    val spaceBarScrubStepDp by prefs.gestures.spaceBarScrubStepDp.collectAsState()
+    val spaceBarScrubDeadzoneDp by prefs.gestures.spaceBarScrubDeadzoneDp.collectAsState()
     val spaceBarCursorLeftEnabled = spaceBarSwipeLeft == SwipeAction.MOVE_CURSOR_LEFT
     val spaceBarCursorRightEnabled = spaceBarSwipeRight == SwipeAction.MOVE_CURSOR_RIGHT
     // TODO make configurable
     val peekDistanceSqMin = with(density) { 30.dp.toPx().pow(2) }
-    val spaceBarScrubDeadzonePx = with(density) { 16.dp.toPx() }
-    val spaceBarScrubStepPx = with(density) { 11.dp.toPx() }
+    val spaceBarScrubDeadzonePx = with(density) { spaceBarScrubDeadzoneDp.coerceIn(8, 32).dp.toPx() }
+    val spaceBarScrubStepPx = with(density) { spaceBarScrubStepDp.coerceIn(6, 24).dp.toPx() }
+    val glideTriggerKeyWidthFactor = glideTriggerPercent.coerceIn(40, 120) / 100f
 
     val pointerTracker = remember(
         touchKeyboard,
         glideEnabled,
+        glideTriggerKeyWidthFactor,
         showSimplePopups,
         spaceBarCursorLeftEnabled,
         spaceBarCursorRightEnabled,
+        spaceBarScrubDeadzonePx,
+        spaceBarScrubStepPx,
     ) {
         PointerTracker(
             touchKeyboard = touchKeyboard,
@@ -710,6 +718,7 @@ fun rememberPointerTracker(
             spaceBarCursorRightEnabled = spaceBarCursorRightEnabled,
             spaceBarScrubDeadzonePx = spaceBarScrubDeadzonePx,
             spaceBarScrubStepPx = spaceBarScrubStepPx,
+            glideTriggerKeyWidthFactor = glideTriggerKeyWidthFactor,
         )
     }
 

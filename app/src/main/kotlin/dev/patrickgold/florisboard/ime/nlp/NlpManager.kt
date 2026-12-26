@@ -170,8 +170,7 @@ class NlpManager(context: Context) {
             precedingWords = precedingWords,
             followingWords = followingWords,
             maxSuggestionCount = maxSuggestionCount,
-            allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-            isPrivateSession = false// TODO keyboardManager.activeState.isIncognitoMode,
+            isPrivateSession = false,
         )
     }
 
@@ -202,13 +201,13 @@ class NlpManager(context: Context) {
         val reqTime = SystemClock.uptimeMillis()
         val newJob = scope.launch {
             val isPrivate = imeController.snapshotState().flags.isIncognitoMode
+            val maxCandidates = prefs.suggestion.maxSuggestionCount.get().coerceIn(3, 8)
             val emojiSuggestions = when {
                 prefs.emoji.suggestionEnabled.get() -> {
                     emojiSuggestionProvider.suggest(
                         subtype = subtype,
                         content = content,
                         maxCandidateCount = prefs.emoji.suggestionCandidateMaxCount.get(),
-                        allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
                         isPrivateSession = isPrivate,
                     )
                 }
@@ -222,8 +221,7 @@ class NlpManager(context: Context) {
                     getSuggestionProvider(subtype).suggest(
                         subtype = subtype,
                         content = content,
-                        maxCandidateCount = 8,
-                        allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
+                        maxCandidateCount = maxCandidates,
                         isPrivateSession = isPrivate,
                     )
                 }
@@ -348,6 +346,23 @@ class NlpManager(context: Context) {
         }
     }
 
+    suspend fun snapshotPersonalStats(
+        subtype: Subtype,
+        topLimit: Int = 15,
+    ): dev.patrickgold.florisboard.ime.nlp.latin.PersonalLanguageModel.StatsSnapshot {
+        return latinLanguageProvider.snapshotPersonalStats(subtype, topLimit)
+    }
+
+    fun getDictionarySize(subtype: Subtype): Int = latinLanguageProvider.getDictionarySizeSync(subtype)
+
+    fun getSuppressedWords(): List<String> = latinLanguageProvider.getSuppressedWordsList()
+
+    suspend fun restoreSuppressedWord(word: String) = latinLanguageProvider.restoreSuppressedWord(word)
+
+    suspend fun resetPersonalModel(subtype: Subtype) = latinLanguageProvider.resetPersonalModel(subtype)
+
+    suspend fun exportPersonalModelJson(subtype: Subtype): String = latinLanguageProvider.exportPersonalModelJson(subtype)
+
     private fun assembleCandidates() {
         runBlocking {
             val candidates = when {
@@ -355,9 +370,8 @@ class NlpManager(context: Context) {
                     clipboardSuggestionProvider.suggest(
                         subtype = Subtype.DEFAULT,
                         content = imeController.snapshotState().content,
-                        maxCandidateCount = 8,
-                        allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-                        isPrivateSession = false // TODO keyboardManager.activeState.isIncognitoMode,
+                        maxCandidateCount = prefs.suggestion.maxSuggestionCount.get().coerceIn(3, 8),
+                        isPrivateSession = false,
                     ).ifEmpty {
                         buildList {
                             internalSuggestionsGuard.withLock {
@@ -437,7 +451,6 @@ class NlpManager(context: Context) {
             subtype: Subtype,
             content: K3Content,
             maxCandidateCount: Int,
-            allowPossiblyOffensive: Boolean,
             isPrivateSession: Boolean,
         ): List<SuggestionCandidate> {
             // Check if enabled

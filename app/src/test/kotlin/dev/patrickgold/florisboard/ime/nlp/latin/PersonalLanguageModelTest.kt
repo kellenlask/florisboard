@@ -264,6 +264,16 @@ class PersonalLanguageModelTest : FunSpec({
             reloaded.removeWord("bike")
             reloaded.trigramCount("on", "my", "bike") shouldBe 0f
             reloaded.predictNextWords("my", 3, prevPrevWord = "on").first() shouldBe "way"
+
+            // Stats snapshot, JSON export, and reset work cleanly
+            reloaded.recordWord("coffee", rawPrevWord = "morning", weight = 2.0f, rawPrevPrevWord = "good")
+            val stats = reloaded.snapshotStats(topLimit = 5)
+            (stats.unigramCount >= 1) shouldBe true
+            (stats.bigramEdgeCount >= 1) shouldBe true
+            (stats.trigramEdgeCount >= 1) shouldBe true
+            reloaded.exportJson().contains("coffee") shouldBe true
+            reloaded.clearAll()
+            reloaded.snapshotStats().unigramCount shouldBe 0
         } finally {
             tempFile.delete()
         }

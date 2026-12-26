@@ -102,7 +102,6 @@ interface SpellingProvider : NlpProvider {
         precedingWords: List<String>,
         followingWords: List<String>,
         maxSuggestionCount: Int,
-        allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean,
     ): SpellingResult
 }
@@ -138,7 +137,6 @@ interface SuggestionProvider : NlpProvider {
         subtype: Subtype,
         content: K3Content,
         maxCandidateCount: Int,
-        allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean,
     ): List<SuggestionCandidate>
 
@@ -290,7 +288,6 @@ object FallbackNlpProvider : SpellingProvider, SuggestionProvider {
         precedingWords: List<String>,
         followingWords: List<String>,
         maxSuggestionCount: Int,
-        allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean,
     ): SpellingResult {
         return SpellingResult.unspecified()
@@ -300,7 +297,6 @@ object FallbackNlpProvider : SpellingProvider, SuggestionProvider {
         subtype: Subtype,
         content: K3Content,
         maxCandidateCount: Int,
-        allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean,
     ): List<SuggestionCandidate> {
         return emptyList()

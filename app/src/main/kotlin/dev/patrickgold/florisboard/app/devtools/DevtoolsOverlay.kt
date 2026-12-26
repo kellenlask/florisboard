@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.clipboardManager
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
+import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.NlpInlineAutofill
 import dev.patrickgold.florisboard.ime.theme.LocalThemeController
 import dev.patrickgold.florisboard.ime.theme.ThemeController
@@ -65,6 +66,7 @@ fun DevtoolsOverlay(modifier: Modifier = Modifier) {
     val themeController = LocalThemeController.current
 
     val devtoolsEnabled by prefs.devtools.enabled.collectAsState()
+    val showLiveDiagnosticsHud by prefs.glide.showLiveDiagnosticsHud.collectAsState()
     val showPrimaryClip by prefs.devtools.showPrimaryClip.collectAsState()
     val showInputStateOverlay by prefs.devtools.showInputStateOverlay.collectAsState()
     val showSpellingOverlay by prefs.devtools.showSpellingOverlay.collectAsState()
@@ -77,6 +79,9 @@ fun DevtoolsOverlay(modifier: Modifier = Modifier) {
         LocalContentColor provides Color.White,
     ) {
         Column(modifier = modifier.fillMaxSize()) {
+            if (showLiveDiagnosticsHud) {
+                LiveGlideDiagnosticsHudOverlay()
+            }
             if (devtoolsEnabled && showPrimaryClip) {
                 DevtoolsClipboardOverlay()
             }
@@ -92,6 +97,37 @@ fun DevtoolsOverlay(modifier: Modifier = Modifier) {
             val loadFailure = theme.loadFailure
             if (loadFailure != null && prefsLoaded) {
                 DevtoolsStylesheetFailedToLoadOverlay(loadFailure)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveGlideDiagnosticsHudOverlay() {
+    val stats by InferenceDiagnostics.statsFlow.collectAsState()
+    val trace = stats.lastGlide
+    val retentionStr = stats.glideRetentionRatePct?.let { "${"%.0f".format(it)}%" } ?: "—"
+    DevtoolsOverlayBox(
+        title = if (trace == null) {
+            "KBoard HUD · waiting for swipe (ret=$retentionStr)"
+        } else {
+            val ctx = listOfNotNull(trace.prevPrevWord, trace.prevWord).joinToString(" ").ifEmpty { "—" }
+            "${"%.1f".format(trace.inferenceTimeMs)}ms · ${trace.prunedCandidateCount}c · ${trace.turningPointCount}t · ctx[$ctx] · ret=$retentionStr"
+        }
+    ) {
+        if (trace != null) {
+            Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)) {
+                for ((idx, c) in trace.topCandidates.take(3).withIndex()) {
+                    val w = c.word.take(11).padEnd(11)
+                    val acroPart = if (c.acronymPenalty > 0f) " a:${"%.1f".format(-c.acronymPenalty)}" else ""
+                    Text(
+                        text = "${idx + 1}.$w ${"%+5.2f".format(c.totalScore)} (g:${"%+.1f".format(c.geometryTerm)} t:${"%+.1f".format(c.turnTerm)} f:${"%+.1f".format(c.freqTerm)} lm:${"%+.1f".format(c.lmBoostTerm)}$acroPart)",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        color = if (idx == 0) Color(0xFF81C784) else Color.White,
+                    )
+                }
             }
         }
     }

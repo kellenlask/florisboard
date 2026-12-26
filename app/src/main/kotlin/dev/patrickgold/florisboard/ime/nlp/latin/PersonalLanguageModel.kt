@@ -331,6 +331,23 @@ class PersonalLanguageModel(
     var bundledModel: BundledNgramModel = BundledNgramModel.Empty
 
     @Volatile
+    var useBundledModel: Boolean = true
+
+    data class StatsSnapshot(
+        val lang: String,
+        val unigramCount: Int,
+        val bigramContextCount: Int,
+        val bigramEdgeCount: Int,
+        val trigramContextCount: Int,
+        val trigramEdgeCount: Int,
+        val bundledBigramContextCount: Int,
+        val bundledTrigramContextCount: Int,
+        val topUnigrams: List<Pair<String, Float>>,
+        val topBigrams: List<Triple<String, String, Float>>,
+        val topTrigrams: List<Triple<String, String, Float>>,
+    )
+
+    @Volatile
     private var dirty = false
     private var eventsSinceDecay = 0
 
@@ -585,10 +602,10 @@ class PersonalLanguageModel(
             personalBoost = min(PERSONAL_BIGRAM_MAX_BOOST, rawBoost)
         }
 
-        val bundled = bundledModel
+        val bundled = if (useBundledModel) bundledModel else BundledNgramModel.Empty
         val bundledBoost = if (!bundled.isEmpty) {
             bundled.getBigramBoost(prevKey, wordKey)
-        } else if (lang == "en") {
+        } else if (useBundledModel && lang == "en") {
             val seeds = ENGLISH_SEED_BIGRAMS[prevKey]
             if (seeds != null) {
                 val idx = seeds.indexOf(wordKey)
@@ -628,7 +645,7 @@ class PersonalLanguageModel(
             personalBoost = min(PERSONAL_TRIGRAM_MAX_BOOST, rawBoost)
         }
 
-        val bundledBoost = bundledModel.getTrigramBoost(ppKey, pKey, wordKey)
+        val bundledBoost = if (useBundledModel) bundledModel.getTrigramBoost(ppKey, pKey, wordKey) else 0f
         return maxOf(personalBoost, bundledBoost)
     }
 
@@ -699,7 +716,7 @@ class PersonalLanguageModel(
             }
         }
 
-        val bundled = bundledModel
+        val bundled = if (useBundledModel) bundledModel else BundledNgramModel.Empty
         // 3. Bundled trigrams (conversational phrases like "on my -> way", "let me -> know")
         if (results.size < maxCount && prevPrevKey != null && !bundled.isEmpty) {
             val bundledTri = bundled.getTrigramFollowers(prevPrevKey, prevKey)
@@ -721,7 +738,7 @@ class PersonalLanguageModel(
                         tryEmit(w)
                     }
                 }
-            } else if (lang == "en") {
+            } else if (useBundledModel && lang == "en") {
                 val seeds = ENGLISH_SEED_BIGRAMS[prevKey]
                 if (seeds != null) {
                     for (seed in seeds) {
@@ -741,6 +758,79 @@ class PersonalLanguageModel(
 
     fun trigramCount(prevPrevWord: String, prevWord: String, word: String): Float =
         trigrams["${normalizeKey(prevPrevWord)} ${normalizeKey(prevWord)}"]?.get(normalizeKey(word)) ?: 0f
+
+    fun snapshotStats(topLimit: Int = 15): StatsSnapshot {
+        val uniSnapshot = HashMap(unigrams)
+        val biEdges = ArrayList<Triple<String, String, Float>>()
+        var biEdgeCount = 0
+        for ((ctx, followers) in bigrams) {
+            for ((w, c) in followers) {
+                biEdgeCount++
+                biEdges.add(Triple(ctx, w, c))
+            }
+        }
+        val triEdges = ArrayList<Triple<String, String, Float>>()
+        var triEdgeCount = 0
+        for ((ctx, followers) in trigrams) {
+            for ((w, c) in followers) {
+                triEdgeCount++
+                triEdges.add(Triple(ctx, w, c))
+            }
+        }
+        val topUni = uniSnapshot.entries
+            .sortedByDescending { it.value }
+            .take(topLimit)
+            .map { (k, v) -> (displayCase[k] ?: k) to v }
+        val topBi = biEdges
+            .sortedByDescending { it.third }
+            .take(topLimit)
+            .map { (ctx, w, c) -> Triple(displayCase[ctx] ?: ctx, displayCase[w] ?: w, c) }
+        val topTri = triEdges
+            .sortedByDescending { it.third }
+            .take(topLimit)
+            .map { (ctx, w, c) -> Triple(ctx, displayCase[w] ?: w, c) }
+        val bundled = bundledModel
+        return StatsSnapshot(
+            lang = lang,
+            unigramCount = uniSnapshot.size,
+            bigramContextCount = bigrams.size,
+            bigramEdgeCount = biEdgeCount,
+            trigramContextCount = trigrams.size,
+            trigramEdgeCount = triEdgeCount,
+            bundledBigramContextCount = bundled.bigramContextCount,
+            bundledTrigramContextCount = bundled.trigramContextCount,
+            topUnigrams = topUni,
+            topBigrams = topBi,
+            topTrigrams = topTri,
+        )
+    }
+
+    fun clearAll() {
+        synchronized(mutationLock) {
+            unigrams.clear()
+            bigrams.clear()
+            bigramTotals.clear()
+            trigrams.clear()
+            trigramTotals.clear()
+            displayCase.clear()
+            eventsSinceDecay = 0
+            dirty = true
+        }
+        saveToDiskIfDirty()
+    }
+
+    fun exportJson(): String {
+        val snapshot = synchronized(mutationLock) {
+            SerializedModel(
+                version = 2,
+                unigrams = HashMap(unigrams),
+                bigrams = bigrams.mapValues { (_, v) -> HashMap(v) },
+                trigrams = trigrams.mapValues { (_, v) -> HashMap(v) },
+                displayCase = HashMap(displayCase),
+            )
+        }
+        return json.encodeToString(snapshot)
+    }
 
     private fun trimFollowersLocked(
         ctx: String,

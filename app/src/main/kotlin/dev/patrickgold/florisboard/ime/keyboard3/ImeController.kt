@@ -48,6 +48,7 @@ import dev.patrickgold.florisboard.ime.media.emoji.EmojiSuggestionType
 import dev.patrickgold.florisboard.ime.nlp.BreakIterators
 import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.ClipboardSuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.latin.PersonalLanguageModel
@@ -356,6 +357,7 @@ class ImeController(
         }
 
         private fun isLearningAllowed(): Boolean {
+            if (!prefs.suggestion.personalLearningEnabled.get()) return false
             if (state.flags.isIncognitoMode) return false
             if (state.editor.info.isRawInputEditor) return false
             if (state.editor.info.imeOptions.flagNoPersonalizedLearning) return false
@@ -390,7 +392,10 @@ class ImeController(
             val rawText = value.toText()
             val textBefore = state.content.surroundingText.textBefore
             val isUriField = state.flags.keyVariation == KeyVariation.URI
-            val autoCapStandaloneI = !hadRecentGestureCommit &&
+            val autoCapIEnabled = prefs.typing.autoCapitalizeStandaloneI.get() &&
+                (!isUriField || prefs.typing.autoCapitalizeStandaloneIInUri.get())
+            val autoCapStandaloneI = autoCapIEnabled &&
+                !hadRecentGestureCommit &&
                 !state.editor.info.isRawInputEditor &&
                 (state.flags.keyVariation == KeyVariation.NORMAL || isUriField) &&
                 state.content.selection.isCollapsed() &&
@@ -562,6 +567,7 @@ class ImeController(
                 val rejectedPrev = lastGesturePrevWord
                 val rejectedPrevPrev = lastGesturePrevPrevWord
                 clearLastGestureCommit()
+                InferenceDiagnostics.recordGlideBackspaceUndo()
                 if (rejectedWord != null && isLearningAllowed()) {
                     nlpManagerOrNull?.undoWordCommitted(
                         subtype = subtypeManager.activeSubtype,
@@ -701,7 +707,10 @@ class ImeController(
             val textToEmit = if (needsLeadingSpace) " $casedWord" else casedWord
 
             val isUriField = state.flags.keyVariation == KeyVariation.URI
-            val autoCapStandaloneI = needsLeadingSpace &&
+            val autoCapIEnabled = prefs.typing.autoCapitalizeStandaloneI.get() &&
+                (!isUriField || prefs.typing.autoCapitalizeStandaloneIInUri.get())
+            val autoCapStandaloneI = autoCapIEnabled &&
+                needsLeadingSpace &&
                 (state.flags.keyVariation == KeyVariation.NORMAL || isUriField) &&
                 subtypeManager.activeSubtype.primaryLocale.language.equals("en", ignoreCase = true) &&
                 shouldAutoCapitalizeStandaloneI(textBefore, " ", isUriField = isUriField)
@@ -719,6 +728,7 @@ class ImeController(
             lastGestureCommittedWord = rawWord
             lastGesturePrevWord = prevWord
             lastGesturePrevPrevWord = prevPrevWord
+            InferenceDiagnostics.recordGlideCommit()
             if (isLearningAllowed()) {
                 nlpManagerOrNull?.recordWordCommitted(
                     subtype = subtypeManager.activeSubtype,
@@ -745,6 +755,9 @@ class ImeController(
                 replaceCharactersBeforeCursor(countToReplace, replacement)
                 lastGestureCommitLength = replacement.length
                 lastGestureCommittedWord = text
+                if (wrongWord != null && !wrongWord.equals(text, ignoreCase = true)) {
+                    InferenceDiagnostics.recordSmartbarGlideReplacement()
+                }
                 if (isLearningAllowed()) {
                     if (wrongWord != null && !wrongWord.equals(text, ignoreCase = true)) {
                         nlpManagerOrNull?.undoWordCommitted(
@@ -830,6 +843,7 @@ class ImeController(
             super.emitText(textToEmit.asK3String())
             expectedContentQueue.push(state.content)
             clearLastGestureCommit()
+            InferenceDiagnostics.recordNextWordAccepted()
             if (isLearningAllowed()) {
                 nlpManagerOrNull?.recordWordCommitted(
                     subtype = subtypeManager.activeSubtype,

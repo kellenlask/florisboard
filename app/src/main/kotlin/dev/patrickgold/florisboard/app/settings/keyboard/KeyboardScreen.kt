@@ -146,7 +146,7 @@ fun KeyboardScreen() {
             }
 
             SegmentedListColumn(title = stringRes(R.string.pref__keyboard__group_keypress__label)) {
-                val count = 3
+                val count = 2
                 Preference(
                     shapes = ListItemDefaults.segmentedShapes(0, count),
                     title = stringRes(R.string.settings__input_feedback__title),
@@ -157,12 +157,6 @@ fun KeyboardScreen() {
                     shapes = ListItemDefaults.segmentedShapes(1, count),
                     title = stringRes(R.string.pref__keyboard__popup_enabled__label),
                     summary = stringRes(R.string.pref__keyboard__popup_enabled__summary),
-                )
-                SwitchPreference(
-                    prefs.keyboard.spaceBarSwitchesToCharacters,
-                    shapes = ListItemDefaults.segmentedShapes(2, count),
-                    title = stringRes(R.string.pref__keyboard__space_bar_switches_to_characters__label),
-                    summary = stringRes(R.string.pref__keyboard__space_bar_switches_to_characters__summary),
                 )
             }
 
@@ -190,43 +184,6 @@ fun KeyboardScreen() {
                     title = stringRes(R.string.pref__keyboard__long_press_key_hint_placement__label),
                     entries = enumDisplayEntriesOf(LongPressKeyHintPlacement::class),
                     enabledIf = { prefs.keyboard.longPressKeyHintEnabled isEqualTo true },
-                )
-            }
-
-            SegmentedListColumn(title = stringRes(R.string.pref__keyboard__group_multi_tap__label)) {
-                val count = 2
-                TimeoutPreference(
-                    prefs.keyboard.multiTapTimeoutUseSystem,
-                    prefs.keyboard.multiTapTimeout,
-                    shapes = ListItemDefaults.segmentedShapes(0, count),
-                    title = stringRes(R.string.pref__keyboard__multi_tap_timeout__label),
-                    min = 300,
-                    max = 1500,
-                    stepIncrement = 50,
-                    systemTimeout = systemTimingOptions.multiTapTimeout,
-                )
-                SwitchPreference(
-                    prefs.keyboard.multiTapHighlightEnabled,
-                    shapes = ListItemDefaults.segmentedShapes(1, count),
-                    title = stringRes(R.string.pref__keyboard__multi_tap_key_hint_enabled__label),
-                    summary = stringRes(R.string.pref__keyboard__multi_tap_key_hint_enabled__summary),
-                )
-            }
-
-            SegmentedListColumn(title = stringRes(R.string.pref__keyboard__group_flicks__label)) {
-                val count = 2
-                SwitchPreference(
-                    prefs.keyboard.flickKeyHintEnabled,
-                    shapes = ListItemDefaults.segmentedShapes(0, count),
-                    title = "Show flick hints",
-                    summary = "Displays the flick key as a hint",
-                )
-                ListPreference(
-                    prefs.keyboard.flickKeyHintPlacement,
-                    shapes = ListItemDefaults.segmentedShapes(1, count),
-                    title = "Flick hint placement",
-                    entries = enumDisplayEntriesOf(FlickKeyHintPlacement::class),
-                    enabledIf = { prefs.keyboard.flickKeyHintEnabled isEqualTo true },
                 )
             }
         }

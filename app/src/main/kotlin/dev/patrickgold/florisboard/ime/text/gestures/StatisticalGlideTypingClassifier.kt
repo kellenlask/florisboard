@@ -20,7 +20,11 @@ import android.content.Context
 import androidx.collection.LruCache
 import androidx.collection.SparseArrayCompat
 import androidx.collection.set
+import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.core.Subtype
+import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
+import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
+import dev.patrickgold.florisboard.ime.nlp.ScoredCandidateTrace
 import dev.patrickgold.florisboard.nlpManager
 import java.text.Normalizer
 import kotlin.math.abs
@@ -40,7 +44,20 @@ class StatisticalGlideTypingClassifier(
     private val frequencyProvider: (Subtype, String) -> Double,
     private val contextBoostProvider: (Subtype, String?, String) -> Float = { _, _, _ -> 0f },
     private val trigramContextBoostProvider: ((Subtype, String?, String?, String) -> Float)? = null,
+    private val weightsProvider: () -> ScoringWeights = { ScoringWeights.Default },
+    private val traceListener: ((GlideSwipeTrace) -> Unit)? = null,
 ) : GlideTypingClassifier {
+
+    data class ScoringWeights(
+        val freqPriorWeight: Float = FREQ_PRIOR_WEIGHT,
+        val contextBoostScale: Float = 1.0f,
+        val turnCoverageWeight: Float = TURN_COVERAGE_WEIGHT,
+        val acronymPenalty: Float = ACRONYM_GLIDE_PENALTY,
+    ) {
+        companion object {
+            val Default = ScoringWeights()
+        }
+    }
 
     constructor(context: Context) : this(
         nlpManager = context.nlpManager().value,
@@ -53,6 +70,16 @@ class StatisticalGlideTypingClassifier(
         trigramContextBoostProvider = { subtype, prevPrevWord, prevWord, word ->
             nlpManager.getContextBoostForWord(subtype, prevWord, word, prevPrevWord)
         },
+        weightsProvider = {
+            val prefs by FlorisPreferenceStore
+            ScoringWeights(
+                freqPriorWeight = (prefs.glide.freqPriorWeightPercent.get().coerceIn(0, 800)) / 100f,
+                contextBoostScale = (prefs.glide.contextBoostScalePercent.get().coerceIn(0, 200)) / 100f,
+                turnCoverageWeight = (prefs.glide.turnCoverageWeightPercent.get().coerceIn(0, 200)) / 100f,
+                acronymPenalty = (prefs.glide.acronymPenaltyPercent.get().coerceIn(0, 500)) / 100f,
+            )
+        },
+        traceListener = { trace -> InferenceDiagnostics.recordGlideTrace(trace) },
     )
 
     private val gesture = Gesture()
@@ -294,6 +321,7 @@ class StatisticalGlideTypingClassifier(
         val maxSuggestionCount: Int,
         val previousWord: String?,
         val prevPrevWord: String? = null,
+        val weights: ScoringWeights = ScoringWeights.Default,
     )
 
     private val lruSuggestionCache = LruCache<SuggestionCacheKey, List<String>>(SUGGESTION_CACHE_SIZE)
@@ -315,12 +343,19 @@ class StatisticalGlideTypingClassifier(
         if (!ready || gesture.isEmpty) return emptyList()
         val normalizedPrev = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         val normalizedPrevPrev = prevPrevWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        val lookupKey = SuggestionCacheKey(this.gesture, maxSuggestionCount, normalizedPrev, normalizedPrevPrev)
+        val weights = weightsProvider()
+        val lookupKey = SuggestionCacheKey(this.gesture, maxSuggestionCount, normalizedPrev, normalizedPrevPrev, weights)
         return when (val cached = lruSuggestionCache.get(lookupKey)) {
             null -> {
-                val suggestions = unCachedGetSuggestions(maxSuggestionCount, normalizedPrev, normalizedPrevPrev)
+                val suggestions = unCachedGetSuggestions(
+                    maxSuggestionCount = maxSuggestionCount,
+                    previousWord = normalizedPrev,
+                    prevPrevWord = normalizedPrevPrev,
+                    weights = weights,
+                    gestureCompleted = gestureCompleted,
+                )
                 lruSuggestionCache.put(
-                    SuggestionCacheKey(this.gesture.clone(), maxSuggestionCount, normalizedPrev, normalizedPrevPrev),
+                    SuggestionCacheKey(this.gesture.clone(), maxSuggestionCount, normalizedPrev, normalizedPrevPrev, weights),
                     suggestions,
                 )
                 suggestions
@@ -333,9 +368,13 @@ class StatisticalGlideTypingClassifier(
         maxSuggestionCount: Int,
         previousWord: String?,
         prevPrevWord: String?,
+        weights: ScoringWeights,
+        gestureCompleted: Boolean,
     ): List<String> {
+        val startNs = if (traceListener != null) System.nanoTime() else 0L
         val candidates = ArrayList<String>(maxSuggestionCount + 1)
         val candidateScores = ArrayList<Float>(maxSuggestionCount + 1) // higher log-score is better
+        val candidateTraces = if (traceListener != null) ArrayList<ScoredCandidateTrace>(maxSuggestionCount + 1) else null
         val sampleKey = keys.firstOrNull() ?: return emptyList()
         val subtype = currentSubtype ?: return emptyList()
         val keyW = sampleKey.width.coerceAtLeast(1f)
@@ -360,6 +399,11 @@ class StatisticalGlideTypingClassifier(
             outW = turnW,
         )
 
+        val freqWeight = weights.freqPriorWeight
+        val ctxScale = weights.contextBoostScale
+        val turnWeight = weights.turnCoverageWeight
+        val baseAcronymPenalty = weights.acronymPenalty
+
         for (i in remainingWords.indices) {
             val word = remainingWords[i]
             val templates = pruner.getIdealTemplates(word, keysByCharacter)
@@ -367,27 +411,35 @@ class StatisticalGlideTypingClassifier(
 
             val rawFreqNorm = frequencyProvider(subtype, word).toFloat()
             val freqPrior = (((rawFreqNorm * 255f) - 128f) / 127f).coerceIn(0f, 1f)
-            val contextBoost = trigramContextBoostProvider?.invoke(subtype, prevPrevWord, previousWord, word)
+            val rawContextBoost = trigramContextBoostProvider?.invoke(subtype, prevPrevWord, previousWord, word)
                 ?: contextBoostProvider(subtype, previousWord, word)
-            val acronymPenalty = if (isAllCapsAcronym(word)) {
-                (ACRONYM_GLIDE_PENALTY - contextBoost.coerceAtLeast(0f) * ACRONYM_BOOST_RELIEF).coerceAtLeast(0f)
+            val scaledContextBoost = rawContextBoost * ctxScale
+            val acronymPenalty = if (baseAcronymPenalty > 0f && isAllCapsAcronym(word)) {
+                (baseAcronymPenalty - rawContextBoost.coerceAtLeast(0f) * ACRONYM_BOOST_RELIEF).coerceAtLeast(0f)
             } else {
                 0f
             }
+            val freqTerm = freqWeight * freqPrior
 
             var bestWordScore = Float.NEGATIVE_INFINITY
+            var bestShape = 0f
+            var bestLoc = 0f
+            var bestExt = 0f
+            var bestLen = 0f
+            var bestCov = 0f
+            var bestTurn = 0f
             for (t in templates.indices) {
                 val template = templates[t]
 
                 // 1. Shape log-likelihood
                 val avgShapeDist = calcMeanEuclideanDistance(template.normalized, normalizedUserGesture)
                 val shapeNorm = avgShapeDist / SHAPE_SIGMA
-                val shapeLogP = -0.5f * shapeNorm * shapeNorm
+                val shapeTerm = SHAPE_WEIGHT * (-0.5f * shapeNorm * shapeNorm)
 
                 // 2. Location log-likelihood (anisotropically normalized by key width & height)
                 val avgLocDist = calcAnisotropicLocationDistance(template.resampled, userGesture, keyW, keyH)
                 val locNorm = avgLocDist / LOCATION_SIGMA
-                val locLogP = -0.5f * locNorm * locNorm
+                val locTerm = LOCATION_WEIGHT * (-0.5f * locNorm * locNorm)
 
                 // 3. Start & end key anchor log-likelihood (anisotropic)
                 val startDx = (userStartX - template.startKey.centerX) / keyW
@@ -397,24 +449,24 @@ class StatisticalGlideTypingClassifier(
                 val startDistSq = startDx * startDx + startDy * startDy
                 val endDistSq = endDx * endDx + endDy * endDy
                 val extSigmaSq = EXTREMITY_SIGMA * EXTREMITY_SIGMA
-                val extremityLogP = -0.5f * (startDistSq + endDistSq) / extSigmaSq
+                val extTerm = EXTREMITY_WEIGHT * (-0.5f * (startDistSq + endDistSq) / extSigmaSq)
 
                 // 4. Scale-aware path-length difference log-likelihood
                 val templateLenInRadii = template.length / radius
                 val lenDiff = abs(userLength - template.length) / radius
                 val lenSigma = LENGTH_SIGMA_BASE + LENGTH_SIGMA_RATIO * templateLenInRadii
                 val lenNorm = lenDiff / lenSigma
-                val lengthLogP = -0.5f * lenNorm * lenNorm
+                val lenTerm = LENGTH_WEIGHT * (-0.5f * lenNorm * lenNorm)
 
                 // 5. Globally optimal monotonic key-sequence coverage log-likelihood (DP alignment - recall)
                 val excessKeyMissSq = calcOrderedKeyCoverageErrorSq(
                     template.keySequence, userGesture, keyW, keyH, dpBufA, dpBufB
                 )
                 val covSigmaSq = KEY_COVERAGE_SIGMA * KEY_COVERAGE_SIGMA
-                val coverageLogP = -0.5f * excessKeyMissSq / covSigmaSq
+                val covTerm = KEY_COVERAGE_WEIGHT * (-0.5f * excessKeyMissSq / covSigmaSq)
 
                 // 6. Turning-point precision log-likelihood: candidate polyline must explain sharp bends made by user
-                val turnMissSq = if (turnCount > 0) {
+                val turnMissSq = if (turnCount > 0 && turnWeight > 0f) {
                     calcTurningPointCoverageErrorSq(
                         turnX, turnY, turnW, turnCount, template.resampled, keyW, keyH, dpBufA, dpBufB
                     )
@@ -422,21 +474,22 @@ class StatisticalGlideTypingClassifier(
                     0f
                 }
                 val turnSigmaSq = TURN_SIGMA * TURN_SIGMA
-                val turnLogP = -0.5f * turnMissSq / turnSigmaSq
+                val turnTerm = turnWeight * (-0.5f * turnMissSq / turnSigmaSq)
 
                 val totalScore =
-                    SHAPE_WEIGHT * shapeLogP +
-                    LOCATION_WEIGHT * locLogP +
-                    EXTREMITY_WEIGHT * extremityLogP +
-                    LENGTH_WEIGHT * lengthLogP +
-                    KEY_COVERAGE_WEIGHT * coverageLogP +
-                    TURN_COVERAGE_WEIGHT * turnLogP +
-                    FREQ_PRIOR_WEIGHT * freqPrior +
-                    contextBoost -
-                    acronymPenalty
+                    shapeTerm + locTerm + extTerm + lenTerm + covTerm + turnTerm +
+                    freqTerm + scaledContextBoost - acronymPenalty
 
                 if (totalScore > bestWordScore) {
                     bestWordScore = totalScore
+                    if (candidateTraces != null) {
+                        bestShape = shapeTerm
+                        bestLoc = locTerm
+                        bestExt = extTerm
+                        bestLen = lenTerm
+                        bestCov = covTerm
+                        bestTurn = turnTerm
+                    }
                 }
             }
 
@@ -450,11 +503,46 @@ class StatisticalGlideTypingClassifier(
             if (insertIdx < maxSuggestionCount) {
                 candidateScores.add(insertIdx, bestWordScore)
                 candidates.add(insertIdx, word)
+                candidateTraces?.add(
+                    insertIdx,
+                    ScoredCandidateTrace(
+                        word = word,
+                        totalScore = bestWordScore,
+                        shapeTerm = bestShape,
+                        locTerm = bestLoc,
+                        extremityTerm = bestExt,
+                        lengthTerm = bestLen,
+                        coverageTerm = bestCov,
+                        turnTerm = bestTurn,
+                        freqTerm = freqTerm,
+                        lmBoostTerm = scaledContextBoost,
+                        acronymPenalty = acronymPenalty,
+                    ),
+                )
                 if (candidateScores.size > maxSuggestionCount) {
                     candidateScores.removeAt(maxSuggestionCount)
                     candidates.removeAt(maxSuggestionCount)
+                    candidateTraces?.removeAt(maxSuggestionCount)
                 }
             }
+        }
+
+        if (traceListener != null && candidateTraces != null) {
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+            traceListener.invoke(
+                GlideSwipeTrace(
+                    timestampMs = System.currentTimeMillis(),
+                    prevPrevWord = prevPrevWord,
+                    prevWord = previousWord,
+                    rawPointCount = gesture.pointCount,
+                    pathLengthInRadii = userLength / radius,
+                    turningPointCount = turnCount,
+                    prunedCandidateCount = remainingWords.size,
+                    inferenceTimeMs = elapsedMs,
+                    topCandidates = candidateTraces.take(5),
+                    isCommit = gestureCompleted,
+                )
+            )
         }
 
         return candidates
@@ -1013,6 +1101,9 @@ class StatisticalGlideTypingClassifier(
 
         val isEmpty: Boolean
             get() = size == 0
+
+        val pointCount: Int
+            get() = size
 
         fun addPoint(x: Float, y: Float) {
             if (size >= MAX_SIZE) {

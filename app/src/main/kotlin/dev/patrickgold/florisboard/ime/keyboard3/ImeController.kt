@@ -533,7 +533,13 @@ class ImeController(
                 state.content.selection.isCollapsed() &&
                 !state.editor.info.isRawInputEditor
             ) {
-                val deleteCount = lastGestureCommitLength
+                // Keep any auto-inserted leading space so manually typing or re-gliding
+                // the replacement word stays separated from the preceding word.
+                val deleteCount = if (lastGestureHadLeadingSpace) {
+                    (lastGestureCommitLength - 1).coerceAtLeast(1)
+                } else {
+                    lastGestureCommitLength
+                }
                 val rejectedWord = lastGestureCommittedWord
                 val rejectedPrev = lastGesturePrevWord
                 clearLastGestureCommit()
@@ -546,7 +552,7 @@ class ImeController(
                     )
                 }
                 replaceCharactersBeforeCursor(deleteCount, "")
-                nlpManagerOrNull?.clearSuggestions()
+                refreshNlpSuggestions()
                 return
             }
             clearLastGestureCommit()

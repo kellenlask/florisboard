@@ -31,6 +31,7 @@ import dev.patrickgold.florisboard.lib.util.NetworkUtils
 import dev.patrickgold.florisboard.subtypeManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +45,7 @@ import org.florisboard.lib.kotlin.collectLatestIn
 import org.k3lp.runtime.K3Content
 import org.k3lp.runtime.K3TextRange
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.properties.Delegates
 
 private const val BLANK_STR_PATTERN = "^\\s*$"
@@ -70,6 +72,7 @@ class NlpManager(context: Context) {
     private val providersForceSuggestionOn = mutableMapOf<String, Boolean>()
 
     private val internalSuggestionsGuard = Mutex()
+    private val activeSuggestJob = AtomicReference<Job?>(null)
     private var internalSuggestions by Delegates.observable(SystemClock.uptimeMillis() to listOf<SuggestionCandidate>()) { _, _, _ ->
         scope.launch { assembleCandidates() }
     }
@@ -197,7 +200,7 @@ class NlpManager(context: Context) {
 
     fun suggest(subtype: Subtype, content: K3Content) {
         val reqTime = SystemClock.uptimeMillis()
-        scope.launch {
+        val newJob = scope.launch {
             val isPrivate = imeController.snapshotState().flags.isIncognitoMode
             val emojiSuggestions = when {
                 prefs.emoji.suggestionEnabled.get() -> {
@@ -234,6 +237,7 @@ class NlpManager(context: Context) {
                 }
             }
         }
+        activeSuggestJob.getAndSet(newJob)?.cancel()
     }
 
     fun suggestDirectly(suggestions: List<SuggestionCandidate>) {
@@ -285,6 +289,9 @@ class NlpManager(context: Context) {
     }
 
     fun getFrequencyForWord(subtype: Subtype, word: String): Double {
+        if (subtype.nlpProviders.suggestion == LatinLanguageProvider.ProviderId) {
+            return latinLanguageProvider.getFrequencySync(subtype, word)
+        }
         return runBlocking { getSuggestionProvider(subtype).getFrequencyForWord(subtype, word) }
     }
 

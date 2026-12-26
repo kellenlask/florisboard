@@ -59,15 +59,84 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     private var previewJob: Job? = null
     private var lastTime = System.currentTimeMillis()
 
+    // Lightweight synchronized point buffer: avoids launching a coroutine per 120-240Hz touch sample
+    // and guarantees strict FIFO point ordering across preview refreshes and lift-off.
+    private class PointBatch(
+        val xs: FloatArray,
+        val ys: FloatArray,
+        val forced: BooleanArray,
+        val size: Int,
+    )
+
+    private val pendingPointsLock = Any()
+    private var pendingX = FloatArray(128)
+    private var pendingY = FloatArray(128)
+    private var pendingForce = BooleanArray(128)
+    private var pendingCount = 0
+
+    private fun appendPendingPoint(x: Float, y: Float, force: Boolean) {
+        synchronized(pendingPointsLock) {
+            if (pendingCount >= pendingX.size) {
+                if (pendingX.size >= 2048) {
+                    if (force) {
+                        val last = pendingCount - 1
+                        pendingX[last] = x
+                        pendingY[last] = y
+                        pendingForce[last] = true
+                    }
+                    return
+                }
+                val newCap = pendingX.size * 2
+                pendingX = pendingX.copyOf(newCap)
+                pendingY = pendingY.copyOf(newCap)
+                pendingForce = pendingForce.copyOf(newCap)
+            }
+            pendingX[pendingCount] = x
+            pendingY[pendingCount] = y
+            pendingForce[pendingCount] = force
+            pendingCount++
+        }
+    }
+
+    private fun takePendingBatch(): PointBatch? {
+        synchronized(pendingPointsLock) {
+            val n = pendingCount
+            if (n == 0) return null
+            val batch = PointBatch(
+                xs = pendingX.copyOf(n),
+                ys = pendingY.copyOf(n),
+                forced = pendingForce.copyOf(n),
+                size = n,
+            )
+            pendingCount = 0
+            return batch
+        }
+    }
+
+    private fun clearPendingPoints() {
+        synchronized(pendingPointsLock) {
+            pendingCount = 0
+        }
+    }
+
+    private fun feedBatchToClassifier(batch: PointBatch?) {
+        if (batch == null) return
+        for (i in 0 until batch.size) {
+            glideTypingClassifier.addGesturePoint(batch.xs[i], batch.ys[i], batch.forced[i])
+        }
+    }
+
     override fun onGlideComplete(data: GlideTypingGesture.Detector.PointerData) {
         previewJob?.cancel()
-        updateSuggestionsAsync(MAX_SUGGESTION_COUNT, commit = true) {
+        val finalBatch = takePendingBatch()
+        updateSuggestionsAsync(MAX_SUGGESTION_COUNT, commit = true, batch = finalBatch) {
             glideTypingClassifier.clear()
         }
     }
 
     override fun onGlideCancelled() {
         previewJob?.cancel()
+        clearPendingPoints()
         scope.launch {
             classifierMutex.withLock {
                 glideTypingClassifier.clear()
@@ -76,29 +145,21 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     }
 
     override fun onGlideAddPoint(point: GlideTypingGesture.Detector.Position) {
-        val normalized = GlideTypingGesture.Detector.Position(point.x, point.y)
-
-        scope.launch {
-            classifierMutex.withLock {
-                glideTypingClassifier.addGesturePoint(normalized)
-            }
-        }
+        appendPendingPoint(point.x, point.y, force = false)
 
         val time = System.currentTimeMillis()
-        if (prefs.glide.showPreview.get() && time - lastTime > prefs.glide.previewRefreshDelay.get()) {
-            previewJob?.cancel()
-            previewJob = updateSuggestionsAsync(1, commit = false) {}
+        if (
+            prefs.glide.showPreview.get() &&
+            time - lastTime > prefs.glide.previewRefreshDelay.get() &&
+            previewJob?.isActive != true
+        ) {
+            previewJob = updateSuggestionsAsync(1, commit = false, batch = null) {}
             lastTime = time
         }
     }
 
     fun onGlideAddFinalPoint(point: GlideTypingGesture.Detector.Position) {
-        val normalized = GlideTypingGesture.Detector.Position(point.x, point.y)
-        scope.launch {
-            classifierMutex.withLock {
-                glideTypingClassifier.addGesturePoint(normalized, force = true)
-            }
-        }
+        appendPendingPoint(point.x, point.y, force = true)
     }
 
     /**
@@ -173,6 +234,7 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     private fun updateSuggestionsAsync(
         maxSuggestionsToShow: Int,
         commit: Boolean,
+        batch: PointBatch?,
         callback: (Boolean) -> Unit,
     ): Job {
         val prevWord = PersonalLanguageModel.extractPreviousWordForGlide(
@@ -180,6 +242,11 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
         )
         return scope.launch(Dispatchers.Default) {
             val suggestions = classifierMutex.withLock {
+                // On preview (commit=false), drain pending points inside the lock so cancellation
+                // can never drop points. On commit=true, feed the snapshot taken at lift-off so a
+                // subsequent swipe's points cannot bleed into the completed gesture.
+                val pointsToFeed = if (commit) batch else takePendingBatch()
+                feedBatchToClassifier(pointsToFeed)
                 if (!glideTypingClassifier.ready) {
                     // Try refreshing word data in case preload just finished
                     glideTypingClassifier.setWordData(subtypeManager.activeSubtype)

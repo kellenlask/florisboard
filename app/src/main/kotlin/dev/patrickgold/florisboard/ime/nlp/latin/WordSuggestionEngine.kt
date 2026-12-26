@@ -41,39 +41,88 @@ class WordSuggestionEngine(
     )
 
     private val words: Array<String>
+    private val lowerWords: Array<String>
     private val freqs: IntArray
     private val foldedWords: Array<String>
     private val foldedLengths: IntArray
     private val masks: IntArray
+    private val isAcronymFlags: BooleanArray
     private val exactLowerFreq: HashMap<String, Int>
     private val canonicalByLower: HashMap<String, String>
     private val foldedIndex: HashMap<String, MutableList<Int>>
+    private val indicesByLength: Array<IntArray>
+    private val prefix2Index: HashMap<Int, IntArray>
 
     init {
         val sortedEntries = wordFreqMap.entries.sortedByDescending { it.value }
         val count = sortedEntries.size
         words = Array(count) { "" }
+        lowerWords = Array(count) { "" }
         freqs = IntArray(count)
         foldedWords = Array(count) { "" }
         foldedLengths = IntArray(count)
         masks = IntArray(count)
+        isAcronymFlags = BooleanArray(count)
         exactLowerFreq = HashMap(count * 2)
         canonicalByLower = HashMap(count * 2)
         foldedIndex = HashMap(count * 2)
 
+        var maxLen = 0
         for (i in 0 until count) {
             val (w, freq) = sortedEntries[i]
             val lower = w.lowercase(locale)
             val folded = foldWord(lower)
             val clampedFreq = freq.coerceIn(1, 255)
             words[i] = w
+            lowerWords[i] = lower
             freqs[i] = clampedFreq
             foldedWords[i] = folded
             foldedLengths[i] = folded.length
+            if (folded.length > maxLen) maxLen = folded.length
             masks[i] = computeAsciiMask(folded)
+            isAcronymFlags[i] = isAllCapsAcronym(w)
             exactLowerFreq[lower] = maxOf(exactLowerFreq[lower] ?: 0, clampedFreq)
             canonicalByLower.putIfAbsent(lower, w)
             foldedIndex.getOrPut(folded) { ArrayList(2) }.add(i)
+        }
+
+        // Build length-bucketed index (preserving frequency-descending order) so fuzzy search
+        // only visits words within +/- maxEditDist of the input length.
+        val lenCounts = IntArray(maxLen + 1)
+        for (i in 0 until count) {
+            lenCounts[foldedLengths[i]]++
+        }
+        indicesByLength = Array(maxLen + 1) { len -> IntArray(lenCounts[len]) }
+        val lenOffsets = IntArray(maxLen + 1)
+        for (i in 0 until count) {
+            val len = foldedLengths[i]
+            indicesByLength[len][lenOffsets[len]++] = i
+        }
+
+        // Build 2-character folded prefix index (frequency-descending) for fast prefix completion.
+        val prefix2Counts = HashMap<Int, Int>(1024)
+        for (i in 0 until count) {
+            val fw = foldedWords[i]
+            if (fw.length >= 2) {
+                val key = packPrefix2(fw[0], fw[1])
+                prefix2Counts[key] = (prefix2Counts[key] ?: 0) + 1
+            }
+        }
+        prefix2Index = HashMap(prefix2Counts.size * 2)
+        val prefix2Offsets = HashMap<Int, Int>(prefix2Counts.size * 2)
+        for ((key, sz) in prefix2Counts) {
+            prefix2Index[key] = IntArray(sz)
+            prefix2Offsets[key] = 0
+        }
+        for (i in 0 until count) {
+            val fw = foldedWords[i]
+            if (fw.length >= 2) {
+                val key = packPrefix2(fw[0], fw[1])
+                val arr = prefix2Index[key]!!
+                val off = prefix2Offsets[key]!!
+                arr[off] = i
+                prefix2Offsets[key] = off + 1
+            }
         }
     }
 
@@ -106,24 +155,39 @@ class WordSuggestionEngine(
         val foldedExactMatches = ArrayList<Suggestion>()
         foldedIndex[foldedInput]?.forEach { idx ->
             val candidate = words[idx]
-            val candidateLower = candidate.lowercase(locale)
+            val candidateLower = lowerWords[idx]
             val isProperCaseFix = candidateLower == lowerInput &&
                 candidate != input &&
                 !isAllCapsInput &&
-                candidate.any { it.isUpperCase() }
+                candidate != candidateLower
             if (candidateLower != lowerInput || isProperCaseFix) {
                 foldedExactMatches.add(Suggestion(candidate, freqs[idx], isCorrection = true))
             }
         }
 
-        // 2. Prefix completions (base array is freq-sorted; collect extra then re-rank with personal/context boost)
+        // 2. Prefix completions (base buckets are freq-sorted; collect extra then re-rank with personal/context boost)
         val prefixMatches = ArrayList<Suggestion>(maxCount * 4)
         val prefixLimit = maxCount * 4
-        for (i in words.indices) {
-            val fw = foldedWords[i]
-            if (fw.length > foldedInput.length && fw.startsWith(foldedInput)) {
-                prefixMatches.add(Suggestion(words[i], freqs[i], isCorrection = false))
-                if (prefixMatches.size >= prefixLimit) break
+        if (foldedInput.length >= 2) {
+            val bucket = prefix2Index[packPrefix2(foldedInput[0], foldedInput[1])]
+            if (bucket != null) {
+                for (bIdx in bucket.indices) {
+                    val i = bucket[bIdx]
+                    val fw = foldedWords[i]
+                    if (fw.length > foldedInput.length && fw.startsWith(foldedInput)) {
+                        prefixMatches.add(Suggestion(words[i], freqs[i], isCorrection = false))
+                        if (prefixMatches.size >= prefixLimit) break
+                    }
+                }
+            }
+        } else {
+            val firstChar = foldedInput[0]
+            for (i in words.indices) {
+                val fw = foldedWords[i]
+                if (fw.length > 1 && fw[0] == firstChar) {
+                    prefixMatches.add(Suggestion(words[i], freqs[i], isCorrection = false))
+                    if (prefixMatches.size >= prefixLimit) break
+                }
             }
         }
         if (prefixMatches.size > 1) {
@@ -224,52 +288,51 @@ class WordSuggestionEngine(
         val inputFirst = foldedInput[0]
 
         val scored = ArrayList<Pair<Float, Suggestion>>(maxResults * 2)
-        // Reusable DP rows to avoid per-word allocations
-        var prev2 = FloatArray(inputLen + maxEditDist + 2)
-        var prev1 = FloatArray(inputLen + maxEditDist + 2)
-        var curr = FloatArray(inputLen + maxEditDist + 2)
+        val minCandLen = (inputLen - maxEditDist).coerceAtLeast(2)
+        val maxCandLen = (inputLen + maxEditDist).coerceAtMost(indicesByLength.lastIndex)
+        if (minCandLen > maxCandLen) return emptyList()
 
-        for (i in words.indices) {
-            val candLen = foldedLengths[i]
-            if (candLen < 2) continue
-            if (abs(candLen - inputLen) > maxEditDist) continue
-            if (Integer.bitCount(masks[i] xor inputMask) > maxMaskDiff) continue
+        // Reusable DP rows sized once for the maximum candidate length visited
+        val dpBufSize = maxCandLen + 2
+        val prev2 = FloatArray(dpBufSize)
+        val prev1 = FloatArray(dpBufSize)
+        val curr = FloatArray(dpBufSize)
 
-            val candFolded = foldedWords[i]
-            if (candFolded == foldedInput) continue
-            if (words[i].lowercase(locale) == lowerInput) continue
+        for (candLen in minCandLen..maxCandLen) {
+            val bucket = indicesByLength[candLen]
+            for (bIdx in bucket.indices) {
+                val i = bucket[bIdx]
+                if (Integer.bitCount(masks[i] xor inputMask) > maxMaskDiff) continue
 
-            if (candLen + 2 > curr.size) {
-                val newSize = candLen + 4
-                prev2 = FloatArray(newSize)
-                prev1 = FloatArray(newSize)
-                curr = FloatArray(newSize)
-            }
+                val candFolded = foldedWords[i]
+                if (candFolded == foldedInput) continue
+                if (lowerWords[i] == lowerInput) continue
 
-            val dist = weightedOsaDistance(
-                a = foldedInput,
-                b = candFolded,
-                maxDist = maxWeightedDist,
-                neighbors = neighbors,
-                prev2 = prev2,
-                prev1 = prev1,
-                curr = curr,
-            )
-            if (dist <= maxWeightedDist) {
-                val freqBonus = 0.35f * (freqs[i] / 255f)
-                val personalBoost = personalBoostProvider(words[i])
-                val personalBonus = 0.12f * personalBoost
-                val firstCharPenalty = if (candFolded[0] != inputFirst) 0.25f else 0f
-                // Don't fuzzy-correct a typo into an obscure unlearned all-caps acronym
-                // (e.g. "gppd" -> "good", not "PPD"); exact matches like "pdf" -> "PDF"
-                // are handled separately before fuzzy matching.
-                val acronymPenalty = if (isAllCapsAcronym(words[i])) {
-                    (0.55f - personalBoost.coerceAtLeast(0f) * 0.45f).coerceAtLeast(0f)
-                } else {
-                    0f
+                val dist = weightedOsaDistance(
+                    a = foldedInput,
+                    b = candFolded,
+                    maxDist = maxWeightedDist,
+                    neighbors = neighbors,
+                    prev2 = prev2,
+                    prev1 = prev1,
+                    curr = curr,
+                )
+                if (dist <= maxWeightedDist) {
+                    val freqBonus = 0.35f * (freqs[i] / 255f)
+                    val personalBoost = personalBoostProvider(words[i])
+                    val personalBonus = 0.12f * personalBoost
+                    val firstCharPenalty = if (candFolded[0] != inputFirst) 0.25f else 0f
+                    // Don't fuzzy-correct a typo into an obscure unlearned all-caps acronym
+                    // (e.g. "gppd" -> "good", not "PPD"); exact matches like "pdf" -> "PDF"
+                    // are handled separately before fuzzy matching.
+                    val acronymPenalty = if (isAcronymFlags[i]) {
+                        (0.55f - personalBoost.coerceAtLeast(0f) * 0.45f).coerceAtLeast(0f)
+                    } else {
+                        0f
+                    }
+                    val score = dist - freqBonus - personalBonus + firstCharPenalty + acronymPenalty
+                    scored.add(score to Suggestion(words[i], freqs[i], isCorrection = true))
                 }
-                val score = dist - freqBonus - personalBonus + firstCharPenalty + acronymPenalty
-                scored.add(score to Suggestion(words[i], freqs[i], isCorrection = true))
             }
         }
 
@@ -279,6 +342,10 @@ class WordSuggestionEngine(
 
     companion object {
         private val COMBINING_DIACRITICS = Regex("\\p{InCombiningDiacriticalMarks}+")
+
+        private fun packPrefix2(c0: Char, c1: Char): Int {
+            return (c0.code shl 16) or (c1.code and 0xFFFF)
+        }
 
         private fun isAllCapsAcronym(word: String): Boolean {
             var letterCount = 0

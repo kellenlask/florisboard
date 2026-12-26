@@ -69,6 +69,8 @@ import dev.patrickgold.florisboard.lib.FlorisLocale
 import dev.patrickgold.florisboard.subtypeManager
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.florisboard.lib.compose.toMm
@@ -169,10 +171,14 @@ fun ImeKeyboardBox(
         val pointerTracker = rememberPointerTracker(activeTouchKeyboard)
         val trackedOutputPointer by pointerTracker.trackedOutputPointer.collectAsState()
         val trackedPeekPointer by pointerTracker.trackedPeekPointer.collectAsState()
-        val trackedGlidePointer by pointerTracker.trackedGlidePointer.collectAsState()
         val trackedSpaceBarCursorPointer by pointerTracker.trackedSpaceBarCursorPointer.collectAsState()
-        val fadingGlidePoints by pointerTracker.fadingGlidePoints.collectAsState()
         val trackedMultiTapSeq by pointerTracker.trackedMultiTapSeq.collectAsState()
+
+        // Only observe the coarse boolean active-glide state in composition so 120Hz touch moves
+        // never recompose the ~35 key composables; actual trail points are read only in drawWithContent.
+        val isActivelyGliding by remember(pointerTracker) {
+            pointerTracker.trackedGlidePointer.map { it != null }.distinctUntilChanged()
+        }.collectAsState(initial = false)
 
         val keyboardRowHeightDp = FlorisImeSizing.keyboardRowBaseHeight
         val keyboardWidthPx = constraints.maxWidth.toFloat()
@@ -196,19 +202,21 @@ fun ImeKeyboardBox(
             }
         }
 
-        var trailFrameTimeMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-        val hasActiveOrFadingTrail = glideEnabled && glideShowTrail &&
-            (trackedGlidePointer != null || fadingGlidePoints.isNotEmpty())
-        LaunchedEffect(hasActiveOrFadingTrail, trackedGlidePointer, fadingGlidePoints, glideTrailDurationMs) {
-            if (!hasActiveOrFadingTrail) return@LaunchedEffect
+        val trailFrameTimeMs = remember { mutableLongStateOf(System.currentTimeMillis()) }
+        LaunchedEffect(isActivelyGliding, glideEnabled, glideShowTrail, glideTrailDurationMs) {
+            if (!glideEnabled || !glideShowTrail) return@LaunchedEffect
             val durationMs = glideTrailDurationMs.coerceAtLeast(16).toLong()
+            if (!isActivelyGliding && pointerTracker.fadingGlidePoints.value.isEmpty()) {
+                return@LaunchedEffect
+            }
             while (isActive) {
                 withFrameMillis {
-                    trailFrameTimeMs = System.currentTimeMillis()
+                    trailFrameTimeMs.longValue = System.currentTimeMillis()
                 }
-                val activePts = trackedGlidePointer?.points ?: fadingGlidePoints
+                val active = pointerTracker.trackedGlidePointer.value
+                val activePts = active?.points ?: pointerTracker.fadingGlidePoints.value
                 val newestTimestamp = activePts.lastOrNull()?.timestampMs ?: 0L
-                if (trackedGlidePointer == null && (trailFrameTimeMs - newestTimestamp) > durationMs) {
+                if (active == null && (trailFrameTimeMs.longValue - newestTimestamp) > durationMs) {
                     break
                 }
             }
@@ -242,11 +250,13 @@ fun ImeKeyboardBox(
                         }
                     }
                     if (glideEnabled && glideShowTrail) {
-                        val trailPoints = trackedGlidePointer?.points ?: fadingGlidePoints
+                        val nowMs = trailFrameTimeMs.longValue
+                        val trailPoints = pointerTracker.trackedGlidePointer.value?.points
+                            ?: pointerTracker.fadingGlidePoints.value
                         if (trailPoints.size >= 2) {
                             drawSmoothGlideTrail(
                                 points = trailPoints,
-                                nowMs = trailFrameTimeMs,
+                                nowMs = nowMs,
                                 durationMs = glideTrailDurationMs.coerceAtLeast(16),
                                 maxStrokeWidthPx = maxGlideTrailStrokeWidthPx,
                                 baseColor = glideTrailColor,

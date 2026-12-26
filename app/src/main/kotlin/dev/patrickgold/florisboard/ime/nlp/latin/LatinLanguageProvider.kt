@@ -75,8 +75,12 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     private val wordListByLanguage = guardedByLock { mutableMapOf<String, List<String>>() }
     private val engineByLanguage = guardedByLock { mutableMapOf<String, WordSuggestionEngine>() }
     private val localeByLanguage = guardedByLock { mutableMapOf<String, Locale>() }
+    private val wordFreqSnapshotByLanguage = ConcurrentHashMap<String, Map<String, Int>>()
+    private val shortcutsByLanguage = ConcurrentHashMap<String, Map<String, List<Pair<String, Int>>>>()
     private val personalModelByLanguage = ConcurrentHashMap<String, PersonalLanguageModel>()
     private val saveJobsByLanguage = ConcurrentHashMap<String, Job>()
+    @Volatile
+    private var cachedSuppressedWords: Set<String>? = null
     private val wordDataSerializer = MapSerializer(String.serializer(), Int.serializer())
 
     private fun langCodeFor(subtype: Subtype): String {
@@ -144,16 +148,22 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             }
 
             val personalModel = getOrCreatePersonalModel(lang, locale)
-            fun upsertUserWord(rawWord: String, rawFreq: Int) {
+            val shortcutsMap = HashMap<String, MutableList<Pair<String, Int>>>()
+            fun upsertUserWord(rawWord: String, rawFreq: Int, rawShortcut: String? = null) {
                 val w = rawWord.trim()
                 if (w.isEmpty()) return
                 val lower = w.lowercase(locale)
                 if (suppressed.contains(lower)) return
+                val clampedFreq = rawFreq.coerceIn(1, 255)
                 val existingKey = caseIndex[lower]
                 val existingFreq = if (existingKey != null) loadedMap.remove(existingKey) ?: 0 else 0
-                loadedMap[w] = maxOf(existingFreq, rawFreq.coerceIn(1, 255))
+                loadedMap[w] = maxOf(existingFreq, clampedFreq)
                 caseIndex[lower] = w
                 personalModel.rememberDisplayCase(w)
+                val shortcut = rawShortcut?.trim()
+                if (!shortcut.isNullOrEmpty()) {
+                    shortcutsMap.getOrPut(shortcut) { ArrayList(2) }.add(w to clampedFreq)
+                }
             }
             // Merge user dictionary entries (both language-specific and all-languages),
             // letting user casing override any bundled case-variant entry.
@@ -163,15 +173,16 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 val localesToQuery = listOf(subtype.primaryLocale, null)
                 for (loc in localesToQuery) {
                     dictManager.florisUserDictionaryDao()?.queryAll(loc)?.forEach { entry ->
-                        upsertUserWord(entry.word, entry.freq)
+                        upsertUserWord(entry.word, entry.freq, entry.shortcut)
                     }
                     dictManager.systemUserDictionaryDao()?.queryAll(loc)?.forEach { entry ->
-                        upsertUserWord(entry.word, entry.freq)
+                        upsertUserWord(entry.word, entry.freq, entry.shortcut)
                     }
                 }
             }
 
             val wordList = loadedMap.keys.toList()
+            val freqSnapshot = HashMap<String, Int>(loadedMap)
             val engine = WordSuggestionEngine(loadedMap, locale)
             wordDataByLanguage.withLock { byLang ->
                 byLang[lang] = loadedMap
@@ -185,6 +196,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             localeByLanguage.withLock { locales ->
                 locales[lang] = locale
             }
+            wordFreqSnapshotByLanguage[lang] = freqSnapshot
+            shortcutsByLanguage[lang] = shortcutsMap
             loadedMap
         }
     }
@@ -266,17 +279,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             (composingWord.length == 1 || composingWord.drop(1).all { it.isLowerCase() })
         val isAllCaps = composingWord.length > 1 && composingWord.all { it.isUpperCase() }
 
-        val shortcutCandidates = tryOrNull {
-            val dictManager = DictionaryManager.default()
-            dictManager.loadUserDictionariesIfNecessary()
-            buildList {
-                dictManager.florisUserDictionaryDao()?.queryShortcut(composingWord, subtype.primaryLocale)?.forEach {
-                    add(WordSuggestionCandidate(it.word, confidence = it.freq / 255.0, sourceProvider = this@LatinLanguageProvider))
-                }
-                dictManager.systemUserDictionaryDao()?.queryShortcut(composingWord, subtype.primaryLocale)?.forEach {
-                    add(WordSuggestionCandidate(it.word, confidence = it.freq / 255.0, sourceProvider = this@LatinLanguageProvider))
-                }
-            }
+        val shortcutCandidates = shortcutsByLanguage[lang]?.get(composingWord)?.map { (w, freq) ->
+            WordSuggestionCandidate(w, confidence = freq / 255.0, sourceProvider = this@LatinLanguageProvider)
         } ?: emptyList()
 
         val engineSuggestions = engine.suggest(
@@ -286,14 +290,12 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             personalBoostProvider = { cand -> personalModel.getContextBoost(prevWord, cand) },
         )
 
-        val isKnownInUserDict = tryOrNull {
-            DictionaryManager.default().spell(composingWord, subtype.primaryLocale)
-        } ?: false
+        // User dictionary words are already merged into WordSuggestionEngine at load/add time,
+        // so engine.containsExact() checks both bundled and user dictionaries in O(1) with no DB I/O.
         val offerAddWord = !isPrivateSession &&
             composingWord.length >= 2 &&
             composingWord.any { it.isLetter() } &&
-            !engine.containsExact(composingWord) &&
-            !isKnownInUserDict
+            !engine.containsExact(composingWord)
 
         val candidates = ArrayList<SuggestionCandidate>(maxCandidateCount)
         val seen = HashSet<String>()
@@ -361,16 +363,23 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         }
     }
 
-    private fun getSuppressedWordsSet(): MutableSet<String> {
+    private fun getSuppressedWordsSet(): Set<String> {
+        cachedSuppressedWords?.let { return it }
         val raw = prefs.dictionary.suppressedWords.get()
-        if (raw.isBlank()) return HashSet()
-        return raw.lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toHashSet()
+        val parsed = if (raw.isBlank()) {
+            emptySet()
+        } else {
+            raw.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toHashSet()
+        }
+        cachedSuppressedWords = parsed
+        return parsed
     }
 
     private suspend fun saveSuppressedWordsSet(words: Set<String>) {
+        cachedSuppressedWords = words.toHashSet()
         prefs.dictionary.suppressedWords.set(words.sorted().joinToString("\n"))
     }
 
@@ -382,8 +391,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         // If this word was previously suppressed, un-suppress it
         val lower = word.lowercase(Locale.ROOT)
         val suppressed = getSuppressedWordsSet()
-        if (suppressed.remove(lower)) {
-            saveSuppressedWordsSet(suppressed)
+        if (suppressed.contains(lower)) {
+            saveSuppressedWordsSet(suppressed - lower)
         }
 
         try {
@@ -429,6 +438,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             val newEngine = WordSuggestionEngine(mapCopy, locale)
             wordListByLanguage.withLock { it[lang] = newList }
             engineByLanguage.withLock { it[lang] = newEngine }
+            wordFreqSnapshotByLanguage[lang] = mapCopy
             val model = getOrCreatePersonalModel(lang, locale)
             model.rememberDisplayCase(word)
             model.recordWord(word, weight = 1.5f)
@@ -470,9 +480,9 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
 
             // 2. Also add to persistent suppressed-words list so bundled words stay removed too
             val suppressed = getSuppressedWordsSet()
-            val addedToSuppressed = suppressed.add(lower)
+            val addedToSuppressed = !suppressed.contains(lower)
             if (addedToSuppressed) {
-                saveSuppressedWordsSet(suppressed)
+                saveSuppressedWordsSet(suppressed + lower)
             }
 
             // 2b. Remove from personal language models and persist immediately
@@ -502,6 +512,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                     val newEngine = WordSuggestionEngine(mapCopy, langLocale)
                     wordListByLanguage.withLock { it[lang] = newList }
                     engineByLanguage.withLock { it[lang] = newEngine }
+                    wordFreqSnapshotByLanguage[lang] = mapCopy
                 }
                 tryOrNull { glideTypingManager.refreshDictionary() }
             }
@@ -533,7 +544,17 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         }
     }
 
+    fun getFrequencySync(subtype: Subtype, word: String): Double {
+        val lang = langCodeFor(subtype)
+        val map = wordFreqSnapshotByLanguage[lang] ?: return 0.0
+        return (map[word] ?: 0) / 255.0
+    }
+
     override suspend fun getFrequencyForWord(subtype: Subtype, word: String): Double {
+        val lang = langCodeFor(subtype)
+        wordFreqSnapshotByLanguage[lang]?.let { map ->
+            return (map[word] ?: 0) / 255.0
+        }
         val dict = ensureLanguageLoaded(subtype)
         return dict.getOrDefault(word, 0) / 255.0
     }

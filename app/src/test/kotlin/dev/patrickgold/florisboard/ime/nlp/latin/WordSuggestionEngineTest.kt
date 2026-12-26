@@ -117,4 +117,26 @@ class WordSuggestionEngineTest : FunSpec({
             lowerSet.add(w.lowercase(Locale.ENGLISH)) shouldBe true
         }
     }
+
+    test("Tap suggestion and typo correction latency stays well under real-time frame budget") {
+        val engine = loadEngine("data.json", Locale.ENGLISH)
+        val queries = listOf(
+            "t", "th", "the", "teh", "becuase", "recieve", "freind", "helpo", "gppd",
+            "wrld", "definately", "seperate", "keyb", "keyboar", "mississippi", "dont",
+            "cant", "im", "pdf", "somethin", "tomorow", "question", "importnt", "remembe",
+        )
+        // Warmup
+        for (q in queries) engine.suggest(q, 8)
+        val iterations = 10
+        val startNs = System.nanoTime()
+        for (iter in 0 until iterations) {
+            for (q in queries) {
+                engine.suggest(q, 8)
+            }
+        }
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
+        val avgMs = elapsedMs / (queries.size * iterations)
+        println("TAP SUGGESTION BENCHMARK (${queries.size * iterations} queries): avg=${"%.2f".format(avgMs)} ms/keystroke")
+        (avgMs < 5.0) shouldBe true
+    }
 })

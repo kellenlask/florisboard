@@ -387,12 +387,13 @@ class ImeController(
 
             val rawText = value.toText()
             val textBefore = state.content.surroundingText.textBefore
+            val isUriField = state.flags.keyVariation == KeyVariation.URI
             val autoCapStandaloneI = !hadRecentGestureCommit &&
                 !state.editor.info.isRawInputEditor &&
-                state.flags.keyVariation == KeyVariation.NORMAL &&
+                (state.flags.keyVariation == KeyVariation.NORMAL || isUriField) &&
                 state.content.selection.isCollapsed() &&
                 subtypeManager.activeSubtype.primaryLocale.language.equals("en", ignoreCase = true) &&
-                shouldAutoCapitalizeStandaloneI(textBefore, rawText)
+                shouldAutoCapitalizeStandaloneI(textBefore, rawText, isUriField = isUriField)
 
             if (
                 !hadRecentGestureCommit &&
@@ -971,11 +972,24 @@ class ImeController(
          * Returns true when [textBefore] ends with a standalone lowercase English pronoun `i`
          * and [nextText] begins with whitespace, sentence/closing punctuation, or an apostrophe
          * (e.g., `"i "` -> `"I "`, `"hello i."` -> `"hello I."`, `"i'"` -> `"I'"`).
+         *
+         * In URI/browser omnibox fields ([isUriField] = true), only triggers when `i` is preceded
+         * by start-of-input or whitespace and followed by whitespace or an apostrophe, so URLs
+         * (e.g. `site.com/i.html`) are never altered while natural-language search queries still work.
          */
-        internal fun shouldAutoCapitalizeStandaloneI(textBefore: String, nextText: String): Boolean {
+        internal fun shouldAutoCapitalizeStandaloneI(
+            textBefore: String,
+            nextText: String,
+            isUriField: Boolean = false,
+        ): Boolean {
             if (textBefore.isEmpty() || nextText.isEmpty()) return false
             if (textBefore.last() != 'i') return false
             val trigger = nextText[0]
+            if (isUriField) {
+                if (!trigger.isWhitespace() && trigger != '\'' && trigger != '’') return false
+                if (textBefore.length >= 2 && !textBefore[textBefore.length - 2].isWhitespace()) return false
+                return true
+            }
             if (!trigger.isWhitespace() && trigger !in ".,!?;:)'’") return false
             if (textBefore.length >= 2) {
                 val prev = textBefore[textBefore.length - 2]

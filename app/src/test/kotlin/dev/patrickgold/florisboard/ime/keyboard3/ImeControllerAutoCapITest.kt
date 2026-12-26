@@ -26,4 +26,13 @@ class ImeControllerAutoCapITest : FunSpec({
         ImeController.shouldAutoCapitalizeStandaloneI("", " ") shouldBe false
         ImeController.shouldAutoCapitalizeStandaloneI("hello ", " ") shouldBe false
     }
+
+    test("Browser URI/search fields auto-capitalize search queries but never alter URLs") {
+        ImeController.shouldAutoCapitalizeStandaloneI("i", " ", isUriField = true) shouldBe true
+        ImeController.shouldAutoCapitalizeStandaloneI("how do i", " ", isUriField = true) shouldBe true
+        ImeController.shouldAutoCapitalizeStandaloneI("i", "'", isUriField = true) shouldBe true
+        ImeController.shouldAutoCapitalizeStandaloneI("site.com/i", ".", isUriField = true) shouldBe false
+        ImeController.shouldAutoCapitalizeStandaloneI("site.com/i", " ", isUriField = true) shouldBe false
+        ImeController.shouldAutoCapitalizeStandaloneI("https://i", ".", isUriField = true) shouldBe false
+    }
 })

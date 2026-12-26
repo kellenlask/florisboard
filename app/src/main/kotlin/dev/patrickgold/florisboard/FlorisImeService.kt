@@ -51,6 +51,7 @@ import dev.patrickgold.florisboard.ime.keyboard3.ImeEditor
 import dev.patrickgold.florisboard.ime.landscapeinput.ExtractedInputRootView
 import dev.patrickgold.florisboard.ime.landscapeinput.LandscapeInputUiMode
 import dev.patrickgold.florisboard.ime.lifecycle.LifecycleInputMethodService
+import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.NlpInlineAutofill
 import dev.patrickgold.florisboard.ime.smartbar.createInlineSuggestionUiStyleBundle
 import dev.patrickgold.florisboard.ime.theme.WallpaperChangeReceiver
@@ -352,6 +353,16 @@ class FlorisImeService : LifecycleInputMethodService() {
         super.onDestroy()
         unregisterReceiver(wallpaperChangeReceiver)
         FlorisImeServiceReference = WeakReference(null)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        InferenceDiagnostics.recordTrimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        InferenceDiagnostics.recordTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL)
     }
 
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {

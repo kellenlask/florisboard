@@ -18,8 +18,11 @@ package dev.patrickgold.florisboard.ime.nlp.latin
 
 import android.content.Context
 import android.net.Uri
+import android.os.Process
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
+import dev.patrickgold.florisboard.ime.nlp.BenchmarkSummary
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
+import dev.patrickgold.florisboard.ime.nlp.PerfLogger
 import dev.patrickgold.florisboard.lib.devtools.flogError
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -115,9 +118,17 @@ class LlmPredictor(private val context: Context) {
     private var lastEvaluatedKey: String? = null
     @Volatile
     private var cachedTopNextWords: List<Pair<String, Float>> = emptyList()
+    @Volatile
+    private var loadedModelLabel: String = "none"
+    @Volatile
+    private var loadedModelLoadMs: Float = 0f
 
     private val stylePrefixRef = AtomicReference<String>("")
     private val evalLock = Any()
+
+    init {
+        PerfLogger.init(context)
+    }
 
     val isReady: Boolean
         get() = nativeHandle != 0L && _statusFlow.value is LlmStatus.Ready
@@ -144,28 +155,32 @@ class LlmPredictor(private val context: Context) {
         updateStylePrefix(personalPrimerWords)
         scope.launch {
             val mode = prefs.llm.engineMode.get()
+            val threads = prefs.llm.threadCount.get().coerceIn(1, 6)
             if (mode == PredictionEngineMode.NGRAM_ONLY) {
                 unloadInternal()
+                PerfLogger.updateRuntimeMeta(mode.name, "none", threads)
                 return@launch
             }
             if (!KBoardLlmNative.isAvailable()) {
                 _statusFlow.value = LlmStatus.Error("Native llama.cpp library unavailable on this ABI")
+                PerfLogger.updateRuntimeMeta(mode.name, "unavailable", threads)
                 return@launch
             }
             val choice = prefs.llm.modelChoice.get()
-            val threads = prefs.llm.threadCount.get().coerceIn(1, 6)
             val targetPath = resolveModelFile(choice) ?: return@launch
+            val label = if (choice == LlmModelChoice.CUSTOM) {
+                prefs.llm.customModelName.get().ifBlank { File(targetPath).name }
+            } else {
+                choice.displayName
+            }
+            PerfLogger.updateRuntimeMeta(mode.name, label, threads)
             val modelKey = "${choice.name}|$targetPath|$threads"
             if (loadedModelKey == modelKey && nativeHandle != 0L) {
                 return@launch
             }
             loadInternal(
                 path = targetPath,
-                label = if (choice == LlmModelChoice.CUSTOM) {
-                    prefs.llm.customModelName.get().ifBlank { File(targetPath).name }
-                } else {
-                    choice.displayName
-                },
+                label = label,
                 modelKey = modelKey,
                 threads = threads,
             )
@@ -252,11 +267,20 @@ class LlmPredictor(private val context: Context) {
         val handle = nativeHandle
         if (handle == 0L || candidates.isEmpty()) return null
         val normalizedCtx = normalizeContextForPrompt(textBefore)
-        if (normalizedCtx != lastEvaluatedKey) return null
+        if (normalizedCtx != lastEvaluatedKey) {
+            InferenceDiagnostics.recordLlmWarmLookup(hit = false)
+            return null
+        }
+        val t0Ns = System.nanoTime()
         val rawLogProbs = synchronized(evalLock) {
-            if (nativeHandle != handle || normalizedCtx != lastEvaluatedKey) return null
+            if (nativeHandle != handle || normalizedCtx != lastEvaluatedKey) {
+                InferenceDiagnostics.recordLlmWarmLookup(hit = false)
+                return null
+            }
             KBoardLlmNative.scoreWords(handle, candidates)
         }
+        val scoreUs = (System.nanoTime() - t0Ns) / 1_000f
+        InferenceDiagnostics.recordLlmWarmLookup(hit = true, scoreWordsUs = scoreUs)
         return normalizeLogProbsToBoosts(rawLogProbs)
     }
 
@@ -324,10 +348,13 @@ class LlmPredictor(private val context: Context) {
         if (normalizedContext == lastEvaluatedKey) return 0f
 
         val fullPrompt = buildFullPrompt(normalizedContext)
+        val cpuBefore = try { Process.getElapsedCpuTime() } catch (_: Throwable) { 0L }
+        var evalStats = intArrayOf(0, 0, 0)
         val ms = synchronized(evalLock) {
             if (nativeHandle != handle) return -1f
             val evalMs = KBoardLlmNative.evalContext(handle, fullPrompt)
             if (evalMs >= 0f) {
+                evalStats = KBoardLlmNative.getLastEvalStats(handle)
                 val rawTop = KBoardLlmNative.getTopNextWords(handle, 24)
                 cachedTopNextWords = rawTop.mapNotNull { entry ->
                     val tab = entry.indexOf('\t')
@@ -341,11 +368,134 @@ class LlmPredictor(private val context: Context) {
             }
             evalMs
         }
+        val cpuAfter = try { Process.getElapsedCpuTime() } catch (_: Throwable) { cpuBefore }
         if (ms > 0f) {
-            InferenceDiagnostics.recordLlmEvalLatency(ms)
+            InferenceDiagnostics.recordLlmEvalLatency(
+                ms = ms,
+                totalTokens = evalStats.getOrElse(0) { 0 },
+                reusedTokens = evalStats.getOrElse(1) { 0 },
+                evaluatedTokens = evalStats.getOrElse(2) { 0 },
+                cpuDeltaMs = (cpuAfter - cpuBefore).coerceAtLeast(0L).toFloat(),
+            )
         }
         return ms
     }
+
+    /**
+     * Runs a deterministic on-device benchmark across realistic conversational sentences on the
+     * currently selected GGUF model, measuring cold prefill, incremental eval avg/p95, KV-cache
+     * prefix reuse, JNI `scoreWords` latency, CPU ms/word, and post-run PSS/RSS memory.
+     */
+    suspend fun runOnDeviceBenchmark(onProgress: (String) -> Unit): Result<BenchmarkSummary> =
+        withContext(llmDispatcher) {
+            runCatching {
+                if (!KBoardLlmNative.isAvailable()) {
+                    error("Native llama.cpp library unavailable")
+                }
+                val choice = prefs.llm.modelChoice.get()
+                val threads = prefs.llm.threadCount.get().coerceIn(1, 6)
+                val targetPath = resolveModelFile(choice) ?: error("Selected model file unavailable")
+                val label = if (choice == LlmModelChoice.CUSTOM) {
+                    prefs.llm.customModelName.get().ifBlank { File(targetPath).name }
+                } else {
+                    choice.displayName
+                }
+                val modelKey = "${choice.name}|$targetPath|$threads"
+                val wasUnloaded = (nativeHandle == 0L)
+
+                if (loadedModelKey != modelKey || nativeHandle == 0L) {
+                    onProgress("Loading $label…")
+                    loadInternal(path = targetPath, label = label, modelKey = modelKey, threads = threads)
+                }
+                val handle = nativeHandle
+                if (handle == 0L) error("Failed to load $label")
+
+                val sentences = listOf(
+                    "I think we should probably leave around five today so we beat traffic",
+                    "Are you going to be free for dinner tomorrow night near downtown",
+                    "Just wanted to let you know that I am on my way home now",
+                    "Can you send me the link to that article you were talking about",
+                    "I totally forgot to grab coffee before the morning meeting started",
+                    "Let me know when you get a chance to look over the draft",
+                    "We had a great time hiking up by the lake last weekend",
+                    "Sorry I missed your call earlier I was stuck in the car",
+                )
+                val probeCandidates = arrayOf(
+                    "the", "to", "and", "of", "in", "that", "is", "for", "you", "it",
+                    "on", "with", "be", "at", "have", "from", "form", "well", "we'll",
+                    "way", "home", "now", "about", "there",
+                )
+
+                val prefillTimes = ArrayList<Float>()
+                val incTimes = ArrayList<Float>()
+                val scoreTimesUs = ArrayList<Float>()
+                var totalToks = 0L
+                var reusedToks = 0L
+                var wordSteps = 0
+
+                val cpuStart = try { Process.getElapsedCpuTime() } catch (_: Throwable) { 0L }
+
+                for ((sIdx, sentence) in sentences.withIndex()) {
+                    onProgress("Benchmarking $label (${sIdx + 1}/${sentences.size})…")
+                    val words = sentence.split(' ')
+                    val sb = StringBuilder()
+                    for (wIdx in 0 until words.lastIndex) {
+                        if (sb.isNotEmpty()) sb.append(' ')
+                        sb.append(words[wIdx])
+                        val prompt = sb.toString()
+                        val evalMs: Float
+                        val stats: IntArray
+                        val scoreUs: Float
+                        synchronized(evalLock) {
+                            if (nativeHandle != handle) error("Model unloaded during benchmark")
+                            evalMs = KBoardLlmNative.evalContext(handle, prompt)
+                            stats = KBoardLlmNative.getLastEvalStats(handle)
+                            val tScore = System.nanoTime()
+                            KBoardLlmNative.scoreWords(handle, probeCandidates)
+                            scoreUs = (System.nanoTime() - tScore) / 1_000f
+                        }
+                        if (evalMs >= 0f) {
+                            if (wIdx == 0) {
+                                prefillTimes.add(evalMs)
+                            } else {
+                                incTimes.add(evalMs)
+                                wordSteps++
+                            }
+                            totalToks += stats.getOrElse(0) { 0 }.toLong()
+                            reusedToks += stats.getOrElse(1) { 0 }.toLong()
+                            scoreTimesUs.add(scoreUs)
+                        }
+                    }
+                }
+
+                val cpuEnd = try { Process.getElapsedCpuTime() } catch (_: Throwable) { cpuStart }
+                val totalEvalSteps = (prefillTimes.size + wordSteps).coerceAtLeast(1)
+                val mem = PerfLogger.sampleMemory()
+                val sortedInc = incTimes.sorted()
+                val p95Inc = if (sortedInc.isEmpty()) 0f else sortedInc[((sortedInc.size - 1) * 0.95f).toInt()]
+
+                val summary = BenchmarkSummary(
+                    timestampMs = System.currentTimeMillis(),
+                    modelLabel = loadedModelLabel,
+                    threads = threads,
+                    loadMs = loadedModelLoadMs,
+                    coldPrefillAvgMs = if (prefillTimes.isEmpty()) 0f else prefillTimes.sum() / prefillTimes.size,
+                    incEvalAvgMs = if (incTimes.isEmpty()) 0f else incTimes.sum() / incTimes.size,
+                    incEvalP95Ms = p95Inc,
+                    scoreWordsAvgUs = if (scoreTimesUs.isEmpty()) 0f else scoreTimesUs.sum() / scoreTimesUs.size,
+                    kvReusePct = if (totalToks <= 0L) 0f else 100f * reusedToks / totalToks.toFloat(),
+                    cpuMsPerWord = (cpuEnd - cpuStart).coerceAtLeast(0L).toFloat() / totalEvalSteps,
+                    memory = mem,
+                )
+                InferenceDiagnostics.recordBenchmarkResult(summary)
+
+                // Restore unloaded state if user is currently in NGRAM_ONLY mode
+                if (wasUnloaded && prefs.llm.engineMode.get() == PredictionEngineMode.NGRAM_ONLY) {
+                    unloadInternal()
+                }
+                summary
+            }
+        }
 
     private fun resolveModelFile(choice: LlmModelChoice): String? {
         if (choice == LlmModelChoice.CUSTOM) {
@@ -401,12 +551,27 @@ class LlmPredictor(private val context: Context) {
         synchronized(evalLock) {
             nativeHandle = handle
             loadedModelKey = modelKey
+            loadedModelLabel = label
+            loadedModelLoadMs = loadMs
             lastEvaluatedKey = null
             cachedTopNextWords = emptyList()
         }
         _statusFlow.value = LlmStatus.Ready(modelLabel = label, loadMs = loadMs)
         // Warm up the KV-cache style prefix immediately
         evalContextInternal("")
+        val mem = InferenceDiagnostics.recordMemorySample("model_loaded")
+        PerfLogger.logEvent(
+            event = "model_load",
+            model = label,
+            threads = threads,
+            fields = mapOf(
+                "load_ms" to loadMs,
+                "pss_mb" to mem.pssMb,
+                "vm_rss_mb" to mem.vmRssMb,
+                "rss_anon_mb" to mem.rssAnonMb,
+                "rss_file_mb" to mem.rssFileMb,
+            ),
+        )
     }
 
     private fun unloadInternal() {
@@ -414,12 +579,15 @@ class LlmPredictor(private val context: Context) {
             val h = nativeHandle
             nativeHandle = 0L
             loadedModelKey = null
+            loadedModelLabel = "none"
+            loadedModelLoadMs = 0f
             lastEvaluatedKey = null
             cachedTopNextWords = emptyList()
             h
         }
         if (old != 0L) {
             KBoardLlmNative.unloadModel(old)
+            InferenceDiagnostics.recordMemorySample("model_unloaded")
         }
         _statusFlow.value = LlmStatus.Unloaded
     }

@@ -3,8 +3,10 @@ package dev.patrickgold.florisboard.ime.text.gestures
 import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
+import dev.patrickgold.florisboard.ime.nlp.PerfLogger
 import dev.patrickgold.florisboard.ime.nlp.ScoredCandidateTrace
 import dev.patrickgold.florisboard.ime.nlp.ShadowAbEntry
+import dev.patrickgold.florisboard.ime.nlp.ShadowAbOutcome
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.floats.shouldBeGreaterThan
 import io.kotest.matchers.shouldBe
@@ -147,6 +149,53 @@ class LlmHybridGlideTest : FunSpec({
         snap.recentShadowDisagreements.size shouldBe 1
         snap.recentShadowDisagreements.first().llmTop1 shouldBe "form"
         snap.avgLlmEvalMs shouldBe 18.0f
+
+        InferenceDiagnostics.resetSessionStats()
+    }
+
+    test("InferenceDiagnostics resolves Shadow A/B disagreement outcomes and KV/warm-hit metrics") {
+        InferenceDiagnostics.resetSessionStats()
+
+        // 1. Disagreement -> user replaces via Smartbar with LLM's word -> LLM_WIN
+        InferenceDiagnostics.recordGlideCommit("from")
+        InferenceDiagnostics.recordShadowAb(
+            ShadowAbEntry(10L, "fill out the", ngramTop1 = "from", llmTop1 = "form", agreed = false, llmEvalMs = 14f)
+        )
+        InferenceDiagnostics.recordSmartbarGlideReplacement("from", "form")
+
+        // 2. Disagreement -> user moves on to next word without undoing -> NGRAM_KEPT
+        InferenceDiagnostics.recordGlideCommit("well")
+        InferenceDiagnostics.recordShadowAb(
+            ShadowAbEntry(20L, "did really", ngramTop1 = "well", llmTop1 = "we'll", agreed = false, llmEvalMs = 12f)
+        )
+        InferenceDiagnostics.recordGlideCommit("today")
+
+        // 3. Disagreement -> user backspaces and manually types a 3rd word -> BOTH_WRONG
+        InferenceDiagnostics.recordGlideCommit("food")
+        InferenceDiagnostics.recordShadowAb(
+            ShadowAbEntry(30L, "looks really", ngramTop1 = "food", llmTop1 = "good", agreed = false, llmEvalMs = 11f)
+        )
+        InferenceDiagnostics.recordGlideBackspaceUndo("food")
+        InferenceDiagnostics.recordManualWordCommitted("cool")
+
+        // Warm-hit and KV reuse metrics
+        InferenceDiagnostics.recordLlmWarmLookup(hit = true, scoreWordsUs = 45f)
+        InferenceDiagnostics.recordLlmWarmLookup(hit = true, scoreWordsUs = 55f)
+        InferenceDiagnostics.recordLlmWarmLookup(hit = false)
+        InferenceDiagnostics.recordLlmEvalLatency(ms = 60f, totalTokens = 20, reusedTokens = 0, evaluatedTokens = 20, cpuDeltaMs = 180f)
+        InferenceDiagnostics.recordLlmEvalLatency(ms = 12f, totalTokens = 22, reusedTokens = 20, evaluatedTokens = 2, cpuDeltaMs = 30f)
+
+        val snap = InferenceDiagnostics.statsFlow.value
+        snap.shadowLlmWins shouldBe 1
+        snap.shadowNgramKept shouldBe 1
+        snap.shadowBothWrong shouldBe 1
+        snap.recentShadowDisagreements.first { it.timestampMs == 10L }.outcome shouldBe ShadowAbOutcome.LLM_WIN
+        snap.recentShadowDisagreements.first { it.timestampMs == 20L }.outcome shouldBe ShadowAbOutcome.NGRAM_KEPT
+        snap.recentShadowDisagreements.first { it.timestampMs == 30L }.outcome shouldBe ShadowAbOutcome.BOTH_WRONG
+        snap.llmWarmHitRatePct!! shouldBeGreaterThan 66.0f
+        snap.kvCacheReusePct!! shouldBeGreaterThan 47.0f
+        snap.avgScoreWordsUs shouldBe 50f
+        PerfLogger.formatSummaryReport(snap).contains("LLM wins=1") shouldBe true
 
         InferenceDiagnostics.resetSessionStats()
     }

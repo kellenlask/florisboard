@@ -59,6 +59,9 @@ struct LlmEngine {
     int32_t vocab_size = 0;
     int32_t n_ctx = 512;
     bool has_logits = false;
+    int32_t last_total_tokens = 0;
+    int32_t last_reused_tokens = 0;
+    int32_t last_eval_tokens = 0;
 
     std::vector<llama_token> cached_tokens;
     std::vector<float> log_probs;
@@ -172,6 +175,9 @@ struct LlmEngine {
 
         // Exact cache hit!
         if (common == tokens.size() && cached_tokens.size() == tokens.size() && has_logits) {
+            last_total_tokens = static_cast<int32_t>(tokens.size());
+            last_reused_tokens = static_cast<int32_t>(tokens.size());
+            last_eval_tokens = 0;
             auto t1 = std::chrono::steady_clock::now();
             return std::chrono::duration<float, std::milli>(t1 - t0).count();
         }
@@ -239,6 +245,9 @@ struct LlmEngine {
             log_probs[static_cast<size_t>(i)] = logits[i] - log_z;
         }
 
+        last_total_tokens = static_cast<int32_t>(tokens.size());
+        last_reused_tokens = static_cast<int32_t>(common);
+        last_eval_tokens = static_cast<int32_t>(tokens.size() - common);
         cached_tokens = std::move(tokens);
         has_logits = true;
 
@@ -428,6 +437,24 @@ Java_org_florisboard_libnative_KBoardLlmNative_nativeScoreWords(
         }
     }
     env->SetFloatArrayRegion(out, 0, count, scores.data());
+    return out;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_org_florisboard_libnative_KBoardLlmNative_nativeGetLastEvalStats(
+    JNIEnv * env,
+    jclass,
+    jlong handle
+) {
+    jint stats[3] = {0, 0, 0};
+    if (handle != 0) {
+        auto * engine = reinterpret_cast<LlmEngine *>(handle);
+        stats[0] = engine->last_total_tokens;
+        stats[1] = engine->last_reused_tokens;
+        stats[2] = engine->last_eval_tokens;
+    }
+    jintArray out = env->NewIntArray(3);
+    env->SetIntArrayRegion(out, 0, 3, stats);
     return out;
 }
 

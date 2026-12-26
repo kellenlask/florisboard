@@ -93,6 +93,10 @@ class NlpManager(context: Context) {
     var debugOverlayVersion = MutableStateFlow(0)
 
     init {
+        PerfLogger.init(context)
+        scope.launch(Dispatchers.IO) {
+            InferenceDiagnostics.captureBaselineMemoryIfUnset()
+        }
         clipboardManager.primaryClipFlow.collectLatestIn(scope) {
             assembleCandidates()
         }
@@ -122,6 +126,12 @@ class NlpManager(context: Context) {
         }
         prefs.llm.threadCount.asFlow().collectLatestIn(scope) {
             latinLanguageProvider.syncLlmWithPreferences(subtypeManager.activeSubtype)
+        }
+        prefs.llm.perfLoggingEnabled.asFlow().collectLatestIn(scope) { enabled ->
+            PerfLogger.enabled = enabled
+        }
+        prefs.llm.perfLogIncludeText.asFlow().collectLatestIn(scope) { include ->
+            PerfLogger.includeText = include
         }
     }
 
@@ -388,6 +398,10 @@ class NlpManager(context: Context) {
 
     suspend fun importCustomLlmModel(uri: Uri, displayName: String): Result<File> {
         return latinLanguageProvider.importCustomLlmModel(uri, displayName)
+    }
+
+    suspend fun runLlmBenchmark(onProgress: (String) -> Unit): Result<BenchmarkSummary> {
+        return latinLanguageProvider.runLlmBenchmark(onProgress)
     }
 
     fun precomputeLlmContext(textBefore: String) {

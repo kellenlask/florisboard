@@ -411,9 +411,11 @@ class ImeController(
             ) {
                 PersonalLanguageModel.extractCompletedWordAndContext(textBefore)
                     ?.let { (prevPrevWord, prevWord, completedWord) ->
+                        val finalWord = if (autoCapStandaloneI) "I" else completedWord
+                        InferenceDiagnostics.recordManualWordCommitted(finalWord)
                         nlpManagerOrNull?.recordWordCommitted(
                             subtype = subtypeManager.activeSubtype,
-                            word = if (autoCapStandaloneI) "I" else completedWord,
+                            word = finalWord,
                             previousWord = prevWord,
                             weight = 1.0f,
                             isPrivateSession = false,
@@ -567,7 +569,7 @@ class ImeController(
                 val rejectedPrev = lastGesturePrevWord
                 val rejectedPrevPrev = lastGesturePrevPrevWord
                 clearLastGestureCommit()
-                InferenceDiagnostics.recordGlideBackspaceUndo()
+                InferenceDiagnostics.recordGlideBackspaceUndo(rejectedWord)
                 if (rejectedWord != null && isLearningAllowed()) {
                     nlpManagerOrNull?.undoWordCommitted(
                         subtype = subtypeManager.activeSubtype,
@@ -728,7 +730,7 @@ class ImeController(
             lastGestureCommittedWord = rawWord
             lastGesturePrevWord = prevWord
             lastGesturePrevPrevWord = prevPrevWord
-            InferenceDiagnostics.recordGlideCommit()
+            InferenceDiagnostics.recordGlideCommit(rawWord)
             if (isLearningAllowed()) {
                 nlpManagerOrNull?.recordWordCommitted(
                     subtype = subtypeManager.activeSubtype,
@@ -756,7 +758,7 @@ class ImeController(
                 lastGestureCommitLength = replacement.length
                 lastGestureCommittedWord = text
                 if (wrongWord != null && !wrongWord.equals(text, ignoreCase = true)) {
-                    InferenceDiagnostics.recordSmartbarGlideReplacement()
+                    InferenceDiagnostics.recordSmartbarGlideReplacement(wrongWord, text)
                 }
                 if (isLearningAllowed()) {
                     if (wrongWord != null && !wrongWord.equals(text, ignoreCase = true)) {

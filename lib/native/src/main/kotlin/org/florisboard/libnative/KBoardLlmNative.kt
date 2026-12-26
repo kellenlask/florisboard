@@ -42,6 +42,12 @@ object KBoardLlmNative {
         return nativeScoreWords(handle, words)
     }
 
+    /** Returns `[totalTokens, reusedTokens, evaluatedTokens]` from the most recent `evalContext` call. */
+    fun getLastEvalStats(handle: Long): IntArray {
+        if (!loaded || handle == 0L) return intArrayOf(0, 0, 0)
+        return nativeGetLastEvalStats(handle)
+    }
+
     @JvmStatic
     private external fun nativeIsAvailable(): Boolean
 
@@ -59,4 +65,7 @@ object KBoardLlmNative {
 
     @JvmStatic
     private external fun nativeScoreWords(handle: Long, words: Array<String>): FloatArray
+
+    @JvmStatic
+    private external fun nativeGetLastEvalStats(handle: Long): IntArray
 }

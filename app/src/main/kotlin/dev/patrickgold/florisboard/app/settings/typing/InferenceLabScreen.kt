@@ -38,7 +38,10 @@ import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -52,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +73,7 @@ import dev.patrickgold.florisboard.app.components.ScrollableScreenColumn
 import dev.patrickgold.florisboard.app.components.SegmentedListColumn
 import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
+import dev.patrickgold.florisboard.ime.nlp.PerfLogger
 import dev.patrickgold.florisboard.ime.nlp.latin.LlmModelChoice
 import dev.patrickgold.florisboard.ime.nlp.latin.LlmStatus
 import dev.patrickgold.florisboard.ime.nlp.latin.PersonalLanguageModel
@@ -82,7 +87,12 @@ import dev.patrickgold.jetpref.datastore.ui.ListPreference
 import dev.patrickgold.jetpref.datastore.ui.Preference
 import dev.patrickgold.jetpref.datastore.ui.SwitchPreference
 import dev.patrickgold.jetpref.datastore.ui.listPrefEntries
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalJetPrefDatastoreUi::class)
 @Composable
@@ -103,6 +113,9 @@ fun InferenceLabScreen() {
     var suppressedCount by remember { mutableIntStateOf(0) }
     var refreshTrigger by remember { mutableIntStateOf(0) }
     var confirmResetLm by remember { mutableStateOf(false) }
+    var benchmarkRunning by remember { mutableStateOf(false) }
+    var benchmarkProgress by remember { mutableStateOf<String?>(null) }
+    var logSizeBytes by remember { mutableLongStateOf(PerfLogger.getLogSizeBytes()) }
 
     val customModelPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -126,10 +139,28 @@ fun InferenceLabScreen() {
         }
     }
 
+    val perfLogExporter = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/x-ndjson"),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { PerfLogger.exportToUri(context, uri) }
+            result.onSuccess { bytes ->
+                Toast.makeText(context, "Exported ${bytes / 1024} KB of JSONL logs", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(context, "Export failed: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     LaunchedEffect(activeSubtype, refreshTrigger, sessionStats.totalGlideCommits, sessionStats.totalTapQueries) {
         lmStats = nlpManager.snapshotPersonalStats(activeSubtype, topLimit = 12)
         dictSize = nlpManager.getDictionarySize(activeSubtype)
         suppressedCount = nlpManager.getSuppressedWords().size
+        logSizeBytes = PerfLogger.getLogSizeBytes()
+        if (sessionStats.latestMemory == null) {
+            withContext(Dispatchers.IO) { InferenceDiagnostics.recordMemorySample("lab_open") }
+        }
     }
 
     if (confirmResetLm) {
@@ -271,38 +302,229 @@ fun InferenceLabScreen() {
                 )
             }
 
+            // 2. Memory & System Health Card
+            StatsCard(title = "Memory & System Health (Live)") {
+                val mem = sessionStats.latestMemory
+                val base = sessionStats.baselineMemory
+                if (mem != null) {
+                    StatRow("Process PSS / VmRSS", "${"%.1f".format(mem.pssMb)} MB / ${"%.1f".format(mem.vmRssMb)} MB")
+                    StatRow(
+                        "RSS split (Dirty Anon / mmap File)",
+                        "${"%.1f".format(mem.rssAnonMb)} MB / ${"%.1f".format(mem.rssFileMb)} MB",
+                    )
+                    StatRow(
+                        "Native Heap / JVM Heap",
+                        "${"%.1f".format(mem.nativeHeapMb)} MB / ${"%.1f".format(mem.jvmHeapMb)} MB",
+                    )
+                    if (base != null) {
+                        StatRow(
+                            "Delta vs N-gram baseline",
+                            "PSS ${"%+.1f".format(mem.pssMb - base.pssMb)} MB · Anon ${"%+.1f".format(mem.rssAnonMb - base.rssAnonMb)} MB",
+                        )
+                    }
+                    StatRow(
+                        "Thermal / onTrimMemory",
+                        "${mem.thermalLabel} · ${sessionStats.trimMemoryCount} trim events",
+                    )
+                } else {
+                    Text(
+                        text = "Sampling process memory…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { InferenceDiagnostics.recordMemorySample("manual") }
+                                logSizeBytes = PerfLogger.getLogSizeBytes()
+                            }
+                        },
+                    ) {
+                        Text("Sample memory now", fontSize = 12.sp)
+                    }
+                }
+            }
+
+            // 3. LLM Pipeline & Shadow A/B Telemetry Card
             if (engineMode != PredictionEngineMode.NGRAM_ONLY ||
                 sessionStats.shadowTotal > 0 ||
-                sessionStats.recentLlmEvalLatenciesMs.isNotEmpty()
+                sessionStats.recentLlmEvalLatenciesMs.isNotEmpty() ||
+                sessionStats.llmWarmHits + sessionStats.llmWarmMisses > 0
             ) {
-                StatsCard(title = "LLM & Shadow A/B Telemetry") {
+                StatsCard(title = "LLM Pipeline & Shadow A/B Telemetry") {
+                    val warmStr = sessionStats.llmWarmHitRatePct?.let {
+                        "${"%.1f".format(it)}% (${sessionStats.llmWarmHits}/${sessionStats.llmWarmHits + sessionStats.llmWarmMisses})"
+                    } ?: "—"
+                    StatRow("Warm logit hit rate", warmStr)
+                    val kvStr = sessionStats.kvCacheReusePct?.let {
+                        "${"%.1f".format(it)}% (${sessionStats.llmReusedTokens}/${sessionStats.llmTotalTokens} tok)"
+                    } ?: "—"
+                    StatRow("KV-cache prefix reuse", kvStr)
                     StatRow(
-                        "LLM incremental eval (avg / p95)",
+                        "Cold prefill / Inc eval (avg)",
                         if (sessionStats.recentLlmEvalLatenciesMs.isEmpty()) "—"
-                        else "${"%.1f".format(sessionStats.avgLlmEvalMs)} ms / ${"%.1f".format(sessionStats.p95LlmEvalMs)} ms",
+                        else "${"%.1f".format(sessionStats.avgPrefillMs)} ms / ${"%.1f".format(sessionStats.avgIncEvalMs)} ms (p95 ${"%.1f".format(sessionStats.p95IncEvalMs)})",
+                    )
+                    StatRow(
+                        "JNI scoreWords / CPU per eval",
+                        "${if (sessionStats.recentScoreWordsUs.isEmpty()) "—" else "${"%.0f".format(sessionStats.avgScoreWordsUs)} µs"} / " +
+                            "${if (sessionStats.recentEvalCpuMs.isEmpty()) "—" else "${"%.1f".format(sessionStats.avgEvalCpuMs)} ms"}",
                     )
                     val agreementStr = sessionStats.shadowAgreementPct?.let {
                         "${"%.1f".format(it)}% (${sessionStats.shadowAgreed}/${sessionStats.shadowTotal})"
                     } ?: "—"
                     StatRow("Shadow A/B Top-1 agreement", agreementStr)
+                    if (sessionStats.shadowLlmWins + sessionStats.shadowNgramKept + sessionStats.shadowBothWrong > 0) {
+                        StatRow(
+                            "Disagreement outcomes",
+                            "LLM wins: ${sessionStats.shadowLlmWins} · N-gram: ${sessionStats.shadowNgramKept} · Both wrong: ${sessionStats.shadowBothWrong}",
+                        )
+                    }
                     if (sessionStats.recentShadowDisagreements.isNotEmpty()) {
                         HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
                         Text("Recent Shadow A/B Disagreements", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                         Spacer(Modifier.height(2.dp))
-                        for (entry in sessionStats.recentShadowDisagreements.take(8)) {
+                        for (entry in sessionStats.recentShadowDisagreements.take(10)) {
                             val ctxLabel = if (entry.context.isNotEmpty()) "[…${entry.context}] " else ""
                             Text(
-                                text = "${ctxLabel}N-gram: ${entry.ngramTop1}  vs  LLM: ${entry.llmTop1}  (${"%.1f".format(entry.llmEvalMs)}ms)",
+                                text = "[${entry.outcome.shortLabel}] ${ctxLabel}NG:${entry.ngramTop1} vs LLM:${entry.llmTop1} (${"%.1f".format(entry.llmEvalMs)}ms)",
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                lineHeight = 15.sp,
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.5.sp,
                             )
                         }
                     }
                 }
             }
 
-            // 2. Live Session Performance Card
+            // 4. 1-Tap On-Device Benchmark Card
+            StatsCard(title = "On-Device LLM Benchmark") {
+                Text(
+                    text = "Runs 8 conversational sentences (56 incremental steps + 24-word JNI scoring) on the currently selected GGUF model to measure repeatable latency, KV reuse, CPU cost, and RAM.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = benchmarkProgress ?: "Select any model above and tap Run",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        enabled = !benchmarkRunning,
+                        onClick = {
+                            benchmarkRunning = true
+                            benchmarkProgress = "Starting…"
+                            scope.launch {
+                                val res = nlpManager.runLlmBenchmark { msg ->
+                                    benchmarkProgress = msg
+                                }
+                                benchmarkRunning = false
+                                res.onSuccess { b ->
+                                    benchmarkProgress = "Done: ${"%.1f".format(b.incEvalAvgMs)}ms avg · PSS ${"%.0f".format(b.memory.pssMb)}MB"
+                                    logSizeBytes = PerfLogger.getLogSizeBytes()
+                                }.onFailure { err ->
+                                    benchmarkProgress = "Failed: ${err.message}"
+                                    Toast.makeText(context, "Benchmark failed: ${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                    ) {
+                        Text(if (benchmarkRunning) "Running…" else "Run benchmark", fontSize = 12.sp)
+                    }
+                }
+                if (sessionStats.benchmarkHistory.isNotEmpty()) {
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                    Text(
+                        text = "MODEL          INC(avg/p95)  KV%  PSS/ANON   CPU/w",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.5.sp,
+                    )
+                    for (b in sessionStats.benchmarkHistory) {
+                        val shortName = b.modelLabel.substringBefore(" (").take(13).padEnd(13)
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "%s %4.1f/%4.1fms %3.0f%% %3.0f/%3.0fMB %4.1fms",
+                                shortName,
+                                b.incEvalAvgMs,
+                                b.incEvalP95Ms,
+                                b.kvReusePct,
+                                b.memory.pssMb,
+                                b.memory.rssAnonMb,
+                                b.cpuMsPerWord,
+                            ),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                        )
+                    }
+                }
+            }
+
+            // 5. Performance Logging & Export
+            SegmentedListColumn(title = "Performance Logging & Export") {
+                val count = 5
+                SwitchPreference(
+                    prefs.llm.perfLoggingEnabled,
+                    shapes = ListItemDefaults.segmentedShapes(0, count),
+                    title = "JSONL + logcat telemetry",
+                    summary = "Write structured events to filesDir/logs/perf.jsonl and logcat tag KBoardPerf",
+                )
+                SwitchPreference(
+                    prefs.llm.perfLogIncludeText,
+                    shapes = ListItemDefaults.segmentedShapes(1, count),
+                    title = "Include words in exported JSONL",
+                    summary = "Off by default (numeric metrics only); turn on to inspect exact A/B disagreement words",
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    icon = Icons.Default.SaveAlt,
+                    title = "Export perf.jsonl…",
+                    summary = "Current log size: ${"%.1f".format(logSizeBytes / 1024f)} KB (pullable via adb or SAF)",
+                    onClick = {
+                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                        perfLogExporter.launch("kboard_perf_$stamp.jsonl")
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    icon = Icons.Default.ContentCopy,
+                    title = "Copy summary report to clipboard",
+                    summary = "Markdown table of RAM, latency, KV reuse, Shadow A/B win-rate, and benchmarks",
+                    onClick = {
+                        val report = PerfLogger.formatSummaryReport(sessionStats)
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("KBoard Perf Report", report))
+                        Toast.makeText(context, "Copied performance report", Toast.LENGTH_SHORT).show()
+                    },
+                )
+                Preference(
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    icon = Icons.Default.Speed,
+                    title = "Clear perf.jsonl log file",
+                    summary = "Deletes stored JSONL telemetry files on-device",
+                    onClick = {
+                        PerfLogger.clearLogs()
+                        logSizeBytes = 0L
+                        Toast.makeText(context, "Cleared perf.jsonl logs", Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
+
+            // 6. Live Session Performance Card
             StatsCard(title = "Session Performance (Live)") {
                 val retentionStr = sessionStats.glideRetentionRatePct?.let { "${"%.1f".format(it)}%" } ?: "—"
                 StatRow("Glide Top-1 retention", retentionStr)

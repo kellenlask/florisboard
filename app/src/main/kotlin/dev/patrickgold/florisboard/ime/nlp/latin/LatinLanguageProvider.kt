@@ -28,6 +28,7 @@ import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.dictionary.DictionaryManager
 import dev.patrickgold.florisboard.ime.dictionary.UserDictionaryEntry
 import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.BenchmarkSummary
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.ScoredCandidateTrace
 import dev.patrickgold.florisboard.ime.nlp.ShadowAbEntry
@@ -249,6 +250,10 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
 
     suspend fun importCustomLlmModel(uri: Uri, displayName: String): Result<File> {
         return llmPredictor.importCustomModel(uri, displayName)
+    }
+
+    suspend fun runLlmBenchmark(onProgress: (String) -> Unit): Result<BenchmarkSummary> {
+        return llmPredictor.runOnDeviceBenchmark(onProgress)
     }
 
     fun precomputeLlmContext(textBefore: String) {

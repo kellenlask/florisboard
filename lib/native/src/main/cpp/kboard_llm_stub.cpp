@@ -36,4 +36,12 @@ Java_org_florisboard_libnative_KBoardLlmNative_nativeScoreWords(JNIEnv * env, jc
     return out;
 }
 
+JNIEXPORT jintArray JNICALL
+Java_org_florisboard_libnative_KBoardLlmNative_nativeGetLastEvalStats(JNIEnv * env, jclass, jlong) {
+    jint zeros[3] = {0, 0, 0};
+    jintArray out = env->NewIntArray(3);
+    env->SetIntArrayRegion(out, 0, 3, zeros);
+    return out;
+}
+
 } // extern "C"

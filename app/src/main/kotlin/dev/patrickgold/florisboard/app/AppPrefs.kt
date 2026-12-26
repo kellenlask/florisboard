@@ -418,6 +418,14 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
             key = "llm__thread_count",
             default = 4,
         )
+        val perfLoggingEnabled = boolean(
+            key = "llm__perf_logging_enabled",
+            default = true,
+        )
+        val perfLogIncludeText = boolean(
+            key = "llm__perf_log_include_text",
+            default = false,
+        )
     }
 
     val inputFeedback = InputFeedback()

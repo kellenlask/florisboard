@@ -78,6 +78,76 @@ enum class ShadowAbOutcome(val shortLabel: String) {
     BOTH_WRONG("BOTH WRONG"),
 }
 
+enum class AbArm {
+    NGRAM,
+    LLM,
+    COLD_FALLBACK,
+}
+
+/**
+ * Per-swipe decision made in Blind Randomized A/B (50/50) mode.
+ */
+data class AbSwipeDecision(
+    val timestampMs: Long,
+    val modelLabel: String,
+    val arm: AbArm,
+    val ngramTop1: String,
+    val llmTop1: String?,
+    val disagreed: Boolean,
+    val glideMs: Float,
+)
+
+/**
+ * Aggregated accuracy & accept-rate metrics for one arm (N-gram or LLM) against a specific model.
+ */
+data class ArmMetrics(
+    val commits: Int = 0,
+    val backspaces: Int = 0,
+    val replacements: Int = 0,
+    val disagreedCommits: Int = 0,
+    val disagreedUndos: Int = 0,
+    val nextWordsShown: Int = 0,
+    val nextWordsAccepted: Int = 0,
+) {
+    val retentionPct: Float?
+        get() {
+            if (commits <= 0) return null
+            val undone = (backspaces + replacements).coerceAtMost(commits)
+            return 100f * (commits - undone) / commits.toFloat()
+        }
+
+    val disagreedRetentionPct: Float?
+        get() {
+            if (disagreedCommits <= 0) return null
+            val undone = disagreedUndos.coerceAtMost(disagreedCommits)
+            return 100f * (disagreedCommits - undone) / disagreedCommits.toFloat()
+        }
+
+    val nextWordAcceptPct: Float?
+        get() = if (nextWordsShown <= 0) null else 100f * nextWordsAccepted / nextWordsShown.toFloat()
+}
+
+/**
+ * Head-to-head Blind Randomized A/B scorecard for one GGUF model vs N-gram baseline.
+ */
+data class ModelAbScorecard(
+    val modelLabel: String,
+    val ngramArm: ArmMetrics = ArmMetrics(),
+    val llmArm: ArmMetrics = ArmMetrics(),
+    val coldFallbacks: Int = 0,
+) {
+    val totalTrials: Int get() = ngramArm.commits + llmArm.commits
+    val totalDisagreedTrials: Int get() = ngramArm.disagreedCommits + llmArm.disagreedCommits
+
+    /** LLM retention minus N-gram retention on disagreed swipes only (positive = LLM wins). */
+    val disagreedLiftPct: Float?
+        get() {
+            val l = llmArm.disagreedRetentionPct ?: return null
+            val n = ngramArm.disagreedRetentionPct ?: return null
+            return l - n
+        }
+}
+
 /**
  * Shadow A/B comparison event contrasting N-gram #1 vs. LLM #1 on the exact same swipe.
  */
@@ -143,6 +213,7 @@ data class SessionStatsSnapshot(
     val trimMemoryCount: Int = 0,
     val lastTrimLevel: Int? = null,
     val benchmarkHistory: List<BenchmarkSummary> = emptyList(),
+    val abScorecards: List<ModelAbScorecard> = emptyList(),
 ) {
     val avgGlideMs: Float
         get() = if (recentGlides.isEmpty()) 0f else recentGlides.sumOf { it.inferenceTimeMs.toDouble() }.toFloat() / recentGlides.size
@@ -254,6 +325,15 @@ object InferenceDiagnostics {
     // or backspaces and re-types/re-glides the intended word.
     private var pendingDisagreement: ShadowAbEntry? = null
     private var awaitingReplacementDisagreement: ShadowAbEntry? = null
+
+    // Tracks Blind Randomized A/B (50/50) trials per model
+    private val abScorecardsByModel = LinkedHashMap<String, ModelAbScorecard>()
+    private var proposedAbSwipe: AbSwipeDecision? = null
+    private var pendingAbCommit: AbSwipeDecision? = null
+    private var awaitingAbReplacement: AbSwipeDecision? = null
+    private var lastNextWordAbArm: AbArm? = null
+    private var lastNextWordAbModel: String? = null
+    private var lastNextWordAbAccepted = false
 
     private var baselineMemory: MemorySnapshot? = null
     private var latestMemory: MemorySnapshot? = null
@@ -371,10 +451,40 @@ object InferenceDiagnostics {
         }
     }
 
+    fun recordAbSwipeProposed(decision: AbSwipeDecision) {
+        synchronized(lock) {
+            proposedAbSwipe = decision
+        }
+    }
+
+    fun recordNextWordAbShown(arm: AbArm, modelLabel: String, disagreed: Boolean) {
+        synchronized(lock) {
+            lastNextWordAbArm = arm
+            lastNextWordAbModel = modelLabel
+            lastNextWordAbAccepted = false
+            val card = abScorecardsByModel.getOrPut(modelLabel) { ModelAbScorecard(modelLabel) }
+            abScorecardsByModel[modelLabel] = when (arm) {
+                AbArm.NGRAM -> card.copy(ngramArm = card.ngramArm.copy(nextWordsShown = card.ngramArm.nextWordsShown + 1))
+                AbArm.LLM -> card.copy(llmArm = card.llmArm.copy(nextWordsShown = card.llmArm.nextWordsShown + 1))
+                AbArm.COLD_FALLBACK -> card
+            }
+            publishLocked()
+        }
+        PerfLogger.logEvent(
+            event = "next_word_ab_shown",
+            model = modelLabel,
+            fields = mapOf("arm" to arm.name, "disagreed" to disagreed),
+        )
+    }
+
     fun recordGlideCommit(committedWord: String? = null) {
-        var resolved: ShadowAbEntry? = null
+        var resolvedShadow: ShadowAbEntry? = null
+        var finalizedKeptTrial: AbSwipeDecision? = null
+        var finalizedReplacementTrial: Pair<AbSwipeDecision, Boolean>? = null
         synchronized(lock) {
             totalGlideCommits++
+
+            // 1. Resolve Shadow A/B outcome
             val awaiting = awaitingReplacementDisagreement
             if (awaiting != null && committedWord != null) {
                 val outcome = if (committedWord.equals(awaiting.llmTop1, ignoreCase = true)) {
@@ -382,18 +492,69 @@ object InferenceDiagnostics {
                 } else {
                     ShadowAbOutcome.BOTH_WRONG
                 }
-                resolved = resolveDisagreementLocked(awaiting, outcome, committedWord)
+                resolvedShadow = resolveDisagreementLocked(awaiting, outcome, committedWord)
                 awaitingReplacementDisagreement = null
             } else {
                 val pending = pendingDisagreement
                 if (pending != null) {
-                    resolved = resolveDisagreementLocked(pending, ShadowAbOutcome.NGRAM_KEPT, pending.ngramTop1)
+                    resolvedShadow = resolveDisagreementLocked(pending, ShadowAbOutcome.NGRAM_KEPT, pending.ngramTop1)
                     pendingDisagreement = null
+                }
+            }
+
+            // 2. Resolve Blind Randomized A/B previous trial & record new proposed trial
+            val awaitingAb = awaitingAbReplacement
+            if (awaitingAb != null && committedWord != null) {
+                val otherWord = if (awaitingAb.arm == AbArm.NGRAM) awaitingAb.llmTop1 else awaitingAb.ngramTop1
+                val pickedOther = otherWord != null && committedWord.equals(otherWord, ignoreCase = true)
+                finalizedReplacementTrial = awaitingAb to pickedOther
+                awaitingAbReplacement = null
+            }
+            val prevPendingAb = pendingAbCommit
+            if (prevPendingAb != null) {
+                finalizedKeptTrial = prevPendingAb
+                pendingAbCommit = null
+            }
+
+            val proposed = proposedAbSwipe
+            if (proposed != null) {
+                proposedAbSwipe = null
+                val card = abScorecardsByModel.getOrPut(proposed.modelLabel) { ModelAbScorecard(proposed.modelLabel) }
+                abScorecardsByModel[proposed.modelLabel] = when (proposed.arm) {
+                    AbArm.NGRAM -> card.copy(
+                        ngramArm = card.ngramArm.copy(
+                            commits = card.ngramArm.commits + 1,
+                            disagreedCommits = card.ngramArm.disagreedCommits + if (proposed.disagreed) 1 else 0,
+                        )
+                    )
+                    AbArm.LLM -> card.copy(
+                        llmArm = card.llmArm.copy(
+                            commits = card.llmArm.commits + 1,
+                            disagreedCommits = card.llmArm.disagreedCommits + if (proposed.disagreed) 1 else 0,
+                        )
+                    )
+                    AbArm.COLD_FALLBACK -> card.copy(coldFallbacks = card.coldFallbacks + 1)
+                }
+                if (proposed.arm != AbArm.COLD_FALLBACK) {
+                    pendingAbCommit = proposed
+                } else {
+                    // Log cold fallback immediately
+                    finalizedKeptTrial = proposed
                 }
             }
             publishLocked()
         }
-        resolved?.let { logAbOutcome(it) }
+        resolvedShadow?.let { logAbOutcome(it) }
+        finalizedKeptTrial?.let { trial ->
+            logAbTrial(
+                trial = trial,
+                outcome = if (trial.arm == AbArm.COLD_FALLBACK) "COLD_FALLBACK" else "KEPT",
+                pickedOtherArm = false,
+            )
+        }
+        finalizedReplacementTrial?.let { (trial, pickedOther) ->
+            logAbTrial(trial = trial, outcome = "BACKSPACED", pickedOtherArm = pickedOther)
+        }
     }
 
     fun recordGlideBackspaceUndo(rejectedWord: String? = null) {
@@ -404,12 +565,34 @@ object InferenceDiagnostics {
                 awaitingReplacementDisagreement = pending
                 pendingDisagreement = null
             }
+            val pendingAb = pendingAbCommit
+            if (pendingAb != null) {
+                val card = abScorecardsByModel.getOrPut(pendingAb.modelLabel) { ModelAbScorecard(pendingAb.modelLabel) }
+                abScorecardsByModel[pendingAb.modelLabel] = when (pendingAb.arm) {
+                    AbArm.NGRAM -> card.copy(
+                        ngramArm = card.ngramArm.copy(
+                            backspaces = card.ngramArm.backspaces + 1,
+                            disagreedUndos = card.ngramArm.disagreedUndos + if (pendingAb.disagreed) 1 else 0,
+                        )
+                    )
+                    AbArm.LLM -> card.copy(
+                        llmArm = card.llmArm.copy(
+                            backspaces = card.llmArm.backspaces + 1,
+                            disagreedUndos = card.llmArm.disagreedUndos + if (pendingAb.disagreed) 1 else 0,
+                        )
+                    )
+                    AbArm.COLD_FALLBACK -> card
+                }
+                awaitingAbReplacement = pendingAb
+                pendingAbCommit = null
+            }
             publishLocked()
         }
     }
 
     fun recordSmartbarGlideReplacement(wrongWord: String? = null, replacementWord: String? = null) {
-        var resolved: ShadowAbEntry? = null
+        var resolvedShadow: ShadowAbEntry? = null
+        var replacedAbTrial: Pair<AbSwipeDecision, Boolean>? = null
         synchronized(lock) {
             totalSmartbarReplacements++
             val pending = pendingDisagreement
@@ -419,16 +602,44 @@ object InferenceDiagnostics {
                 } else {
                     ShadowAbOutcome.BOTH_WRONG
                 }
-                resolved = resolveDisagreementLocked(pending, outcome, replacementWord)
+                resolvedShadow = resolveDisagreementLocked(pending, outcome, replacementWord)
                 pendingDisagreement = null
+            }
+            val pendingAb = pendingAbCommit
+            if (pendingAb != null) {
+                val card = abScorecardsByModel.getOrPut(pendingAb.modelLabel) { ModelAbScorecard(pendingAb.modelLabel) }
+                abScorecardsByModel[pendingAb.modelLabel] = when (pendingAb.arm) {
+                    AbArm.NGRAM -> card.copy(
+                        ngramArm = card.ngramArm.copy(
+                            replacements = card.ngramArm.replacements + 1,
+                            disagreedUndos = card.ngramArm.disagreedUndos + if (pendingAb.disagreed) 1 else 0,
+                        )
+                    )
+                    AbArm.LLM -> card.copy(
+                        llmArm = card.llmArm.copy(
+                            replacements = card.llmArm.replacements + 1,
+                            disagreedUndos = card.llmArm.disagreedUndos + if (pendingAb.disagreed) 1 else 0,
+                        )
+                    )
+                    AbArm.COLD_FALLBACK -> card
+                }
+                val otherWord = if (pendingAb.arm == AbArm.NGRAM) pendingAb.llmTop1 else pendingAb.ngramTop1
+                val pickedOther = replacementWord != null && otherWord != null && replacementWord.equals(otherWord, ignoreCase = true)
+                replacedAbTrial = pendingAb to pickedOther
+                pendingAbCommit = null
             }
             publishLocked()
         }
-        resolved?.let { logAbOutcome(it) }
+        resolvedShadow?.let { logAbOutcome(it) }
+        replacedAbTrial?.let { (trial, pickedOther) ->
+            logAbTrial(trial = trial, outcome = "REPLACED", pickedOtherArm = pickedOther)
+        }
     }
 
     fun recordManualWordCommitted(word: String) {
-        var resolved: ShadowAbEntry? = null
+        var resolvedShadow: ShadowAbEntry? = null
+        var finalizedKeptTrial: AbSwipeDecision? = null
+        var finalizedReplacementTrial: Pair<AbSwipeDecision, Boolean>? = null
         synchronized(lock) {
             val awaiting = awaitingReplacementDisagreement
             if (awaiting != null) {
@@ -437,24 +648,63 @@ object InferenceDiagnostics {
                 } else {
                     ShadowAbOutcome.BOTH_WRONG
                 }
-                resolved = resolveDisagreementLocked(awaiting, outcome, word)
+                resolvedShadow = resolveDisagreementLocked(awaiting, outcome, word)
                 awaitingReplacementDisagreement = null
             } else {
                 val pending = pendingDisagreement
                 if (pending != null) {
-                    resolved = resolveDisagreementLocked(pending, ShadowAbOutcome.NGRAM_KEPT, pending.ngramTop1)
+                    resolvedShadow = resolveDisagreementLocked(pending, ShadowAbOutcome.NGRAM_KEPT, pending.ngramTop1)
                     pendingDisagreement = null
+                }
+            }
+            val awaitingAb = awaitingAbReplacement
+            if (awaitingAb != null) {
+                val otherWord = if (awaitingAb.arm == AbArm.NGRAM) awaitingAb.llmTop1 else awaitingAb.ngramTop1
+                val pickedOther = otherWord != null && word.equals(otherWord, ignoreCase = true)
+                finalizedReplacementTrial = awaitingAb to pickedOther
+                awaitingAbReplacement = null
+            } else {
+                val prevAb = pendingAbCommit
+                if (prevAb != null) {
+                    finalizedKeptTrial = prevAb
+                    pendingAbCommit = null
                 }
             }
             publishLocked()
         }
-        resolved?.let { logAbOutcome(it) }
+        resolvedShadow?.let { logAbOutcome(it) }
+        finalizedKeptTrial?.let { logAbTrial(it, outcome = "KEPT", pickedOtherArm = false) }
+        finalizedReplacementTrial?.let { (trial, pickedOther) ->
+            logAbTrial(trial, outcome = "BACKSPACED", pickedOtherArm = pickedOther)
+        }
     }
 
     fun recordNextWordAccepted() {
+        var acceptedArm: AbArm? = null
+        var acceptedModel: String? = null
         synchronized(lock) {
             totalNextWordAccepts++
+            val arm = lastNextWordAbArm
+            val model = lastNextWordAbModel
+            if (arm != null && model != null && !lastNextWordAbAccepted) {
+                lastNextWordAbAccepted = true
+                acceptedArm = arm
+                acceptedModel = model
+                val card = abScorecardsByModel.getOrPut(model) { ModelAbScorecard(model) }
+                abScorecardsByModel[model] = when (arm) {
+                    AbArm.NGRAM -> card.copy(ngramArm = card.ngramArm.copy(nextWordsAccepted = card.ngramArm.nextWordsAccepted + 1))
+                    AbArm.LLM -> card.copy(llmArm = card.llmArm.copy(nextWordsAccepted = card.llmArm.nextWordsAccepted + 1))
+                    AbArm.COLD_FALLBACK -> card
+                }
+            }
             publishLocked()
+        }
+        if (acceptedArm != null && acceptedModel != null) {
+            PerfLogger.logEvent(
+                event = "next_word_ab_accepted",
+                model = acceptedModel!!,
+                fields = mapOf("arm" to acceptedArm!!.name),
+            )
         }
     }
 
@@ -592,10 +842,36 @@ object InferenceDiagnostics {
             shadowBothWrong = 0
             pendingDisagreement = null
             awaitingReplacementDisagreement = null
+            abScorecardsByModel.clear()
+            proposedAbSwipe = null
+            pendingAbCommit = null
+            awaitingAbReplacement = null
+            lastNextWordAbArm = null
+            lastNextWordAbModel = null
+            lastNextWordAbAccepted = false
             trimMemoryCount = 0
             lastTrimLevel = null
             publishLocked()
         }
+    }
+
+    private fun logAbTrial(trial: AbSwipeDecision, outcome: String, pickedOtherArm: Boolean) {
+        val fields = mutableMapOf<String, Any?>(
+            "arm" to trial.arm.name,
+            "disagreed" to trial.disagreed,
+            "outcome" to outcome,
+            "picked_other_arm" to pickedOtherArm,
+            "glide_ms" to trial.glideMs,
+        )
+        if (PerfLogger.includeText) {
+            fields["ngram_top1"] = trial.ngramTop1
+            fields["llm_top1"] = trial.llmTop1
+        }
+        PerfLogger.logEvent(
+            event = "ab_trial",
+            model = trial.modelLabel,
+            fields = fields,
+        )
     }
 
     private fun resolveDisagreementLocked(
@@ -672,6 +948,7 @@ object InferenceDiagnostics {
             trimMemoryCount = trimMemoryCount,
             lastTrimLevel = lastTrimLevel,
             benchmarkHistory = benchmarkHistory.toList(),
+            abScorecards = abScorecardsByModel.values.toList(),
         )
     }
 }

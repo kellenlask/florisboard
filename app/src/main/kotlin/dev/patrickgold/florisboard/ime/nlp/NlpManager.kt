@@ -392,6 +392,9 @@ class NlpManager(context: Context) {
     val llmStatusFlow: StateFlow<LlmStatus>
         get() = latinLanguageProvider.llmStatusFlow
 
+    val activeLlmModelLabel: String
+        get() = latinLanguageProvider.activeLlmModelLabel
+
     fun syncLlmWithPreferences() {
         latinLanguageProvider.syncLlmWithPreferences(subtypeManager.activeSubtype)
     }

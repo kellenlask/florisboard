@@ -313,6 +313,20 @@ object PerfLogger {
             appendLine("- JNI scoreWords avg: ${"%.0f".format(Locale.US, stats.avgScoreWordsUs)} us | Avg CPU/eval: ${"%.1f".format(Locale.US, stats.avgEvalCpuMs)} ms")
             appendLine("- Shadow A/B agreement: ${stats.shadowAgreementPct?.let { "%.1f%% (%d/%d)".format(Locale.US, it, stats.shadowAgreed, stats.shadowTotal) } ?: "—"}")
             appendLine("- Disagreement outcomes: LLM wins=${stats.shadowLlmWins}, N-gram kept=${stats.shadowNgramKept}, Both wrong=${stats.shadowBothWrong}")
+            if (stats.abScorecards.isNotEmpty()) {
+                appendLine()
+                appendLine("## Blind Randomized A/B (50/50) Scorecards")
+                for (c in stats.abScorecards) {
+                    val ngRet = c.ngramArm.retentionPct?.let { "%.1f%%".format(Locale.US, it) } ?: "—"
+                    val llmRet = c.llmArm.retentionPct?.let { "%.1f%%".format(Locale.US, it) } ?: "—"
+                    val ngDis = c.ngramArm.disagreedRetentionPct?.let { "%.1f%%".format(Locale.US, it) } ?: "—"
+                    val llmDis = c.llmArm.disagreedRetentionPct?.let { "%.1f%%".format(Locale.US, it) } ?: "—"
+                    val lift = c.disagreedLiftPct?.let { "%+.1f%%".format(Locale.US, it) } ?: "—"
+                    val ngNw = c.ngramArm.nextWordAcceptPct?.let { "%.1f%%".format(Locale.US, it) } ?: "—"
+                    val llmNw = c.llmArm.nextWordAcceptPct?.let { "%.1f%%".format(Locale.US, it) } ?: "—"
+                    appendLine("- ${c.modelLabel}: Overall NG=$ngRet(n=${c.ngramArm.commits}) vs LLM=$llmRet(n=${c.llmArm.commits}) | Disagreed NG=$ngDis(n=${c.ngramArm.disagreedCommits}) vs LLM=$llmDis(n=${c.llmArm.disagreedCommits}) lift=$lift | NextWord NG=$ngNw vs LLM=$llmNw | cold=${c.coldFallbacks}")
+                }
+            }
             if (stats.benchmarkHistory.isNotEmpty()) {
                 appendLine()
                 appendLine("## On-Device Benchmarks")

@@ -6,8 +6,22 @@ Analyze KBoard JSONL telemetry exported from Inference Lab or pulled via ADB:
 """
 
 import json
+import math
 import sys
 from collections import defaultdict
+
+
+def two_prop_z(k1, n1, k2, n2):
+    """Two-proportion z-score for (k2/n2 - k1/n1). Returns (z, p_approx)."""
+    if n1 <= 0 or n2 <= 0:
+        return 0.0, 1.0
+    p1 = k1 / n1
+    p2 = k2 / n2
+    p_pool = (k1 + k2) / (n1 + n2)
+    se = math.sqrt(max(1e-12, p_pool * (1.0 - p_pool) * (1.0 / n1 + 1.0 / n2)))
+    z = (p2 - p1) / se
+    p_val = math.erfc(abs(z) / math.sqrt(2.0))
+    return z, p_val
 
 
 def pct(vals, p):
@@ -46,6 +60,9 @@ def main():
     mems = defaultdict(list)
     ab_outcomes = defaultdict(lambda: defaultdict(int))
     ab_agreed = defaultdict(lambda: [0, 0])
+    ab_trials = defaultdict(lambda: defaultdict(list))
+    nw_ab_shown = defaultdict(lambda: defaultdict(int))
+    nw_ab_acc = defaultdict(lambda: defaultdict(int))
     benchmarks = []
 
     for e in events:
@@ -63,6 +80,12 @@ def main():
                 ab_agreed[e.get("model", "?")][0] += 1
         elif ev == "ab_outcome":
             ab_outcomes[e.get("model", "?")][e.get("outcome", "UNKNOWN")] += 1
+        elif ev == "ab_trial":
+            ab_trials[e.get("model", "?")][e.get("arm", "?")].append(e)
+        elif ev == "next_word_ab_shown":
+            nw_ab_shown[e.get("model", "?")][e.get("arm", "?")] += 1
+        elif ev == "next_word_ab_accepted":
+            nw_ab_acc[e.get("model", "?")][e.get("arm", "?")] += 1
         elif ev == "benchmark":
             benchmarks.append(e)
 
@@ -99,6 +122,36 @@ def main():
             anon = max((x.get("rss_anon_mb", 0.0) for x in items), default=0.0)
             file_mb = max((x.get("rss_file_mb", 0.0) for x in items), default=0.0)
             print(f"{model[:28]:28s} {len(items):7d} {pss:8.1f} {rss:8.1f} {anon:9.1f} {file_mb:9.1f}")
+        print()
+
+    if ab_trials or nw_ab_shown:
+        print("=== Blind Randomized A/B (50/50) Per-Model Scorecard ===")
+        all_models = sorted(set(ab_trials.keys()) | set(nw_ab_shown.keys()))
+        for model in all_models:
+            ng = ab_trials[model]["NGRAM"]
+            llm = ab_trials[model]["LLM"]
+            cold = len(ab_trials[model]["COLD_FALLBACK"])
+            ng_kept = sum(1 for x in ng if x.get("outcome") == "KEPT")
+            llm_kept = sum(1 for x in llm if x.get("outcome") == "KEPT")
+            ng_dis = [x for x in ng if x.get("disagreed")]
+            llm_dis = [x for x in llm if x.get("disagreed")]
+            ng_dis_kept = sum(1 for x in ng_dis if x.get("outcome") == "KEPT")
+            llm_dis_kept = sum(1 for x in llm_dis if x.get("outcome") == "KEPT")
+
+            def fmt_pct(k, n):
+                return f"{100.0 * k / n:5.1f}% (n={n})" if n > 0 else "  —   (n=0)"
+
+            _, p_all = two_prop_z(ng_kept, len(ng), llm_kept, len(llm))
+            _, p_dis = two_prop_z(ng_dis_kept, len(ng_dis), llm_dis_kept, len(llm_dis))
+            sig_dis = " *SIGNIFICANT*" if (len(ng_dis) >= 10 and len(llm_dis) >= 10 and p_dis < 0.05) else ""
+
+            print(f"  Model: {model}  (cold_fallbacks={cold})")
+            print(f"    Overall retention : N-gram {fmt_pct(ng_kept, len(ng))}  vs  LLM {fmt_pct(llm_kept, len(llm))}  (p={p_all:.3f})")
+            print(f"    Disagreed only    : N-gram {fmt_pct(ng_dis_kept, len(ng_dis))}  vs  LLM {fmt_pct(llm_dis_kept, len(llm_dis))}  (p={p_dis:.3f}){sig_dis}")
+            if nw_ab_shown[model]:
+                ng_s, llm_s = nw_ab_shown[model]["NGRAM"], nw_ab_shown[model]["LLM"]
+                ng_a, llm_a = nw_ab_acc[model]["NGRAM"], nw_ab_acc[model]["LLM"]
+                print(f"    Next-word accept  : N-gram {fmt_pct(ng_a, ng_s)}  vs  LLM {fmt_pct(llm_a, llm_s)}")
         print()
 
     if ab_agreed or ab_outcomes:

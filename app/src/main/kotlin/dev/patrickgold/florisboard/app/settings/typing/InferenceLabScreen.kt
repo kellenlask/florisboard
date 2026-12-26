@@ -232,6 +232,11 @@ fun InferenceLabScreen() {
                             description = "Re-rank top-24 glide candidates & next-word predictions with on-device LLM",
                         )
                         entry(
+                            key = PredictionEngineMode.RANDOMIZED_AB,
+                            label = "Blind Randomized A/B (50/50)",
+                            description = "Flip a 50/50 coin on every swipe & next-word between N-gram and LLM to measure unbiased win-rate per model",
+                        )
+                        entry(
                             key = PredictionEngineMode.SHADOW_AB,
                             label = "Shadow A/B Compare",
                             description = "Commit N-gram baseline while running LLM silently in background to compare",
@@ -351,7 +356,52 @@ fun InferenceLabScreen() {
                 }
             }
 
-            // 3. LLM Pipeline & Shadow A/B Telemetry Card
+            // 3. Blind Randomized A/B (50/50) Per-Model Scorecard
+            if (engineMode == PredictionEngineMode.RANDOMIZED_AB || sessionStats.abScorecards.isNotEmpty()) {
+                StatsCard(title = "Blind Randomized A/B Scorecard (Per Model vs N-Gram)") {
+                    if (sessionStats.abScorecards.isEmpty()) {
+                        Text(
+                            text = "Swipe or accept next-word predictions in Blind Randomized A/B mode. Each swipe flips a blind 50/50 coin between N-gram (Arm A) and the active GGUF model (Arm B), preserving a separate scorecard for every model you test.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        for ((idx, card) in sessionStats.abScorecards.withIndex()) {
+                            if (idx > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            val shortModel = card.modelLabel.substringBefore(" (")
+                            Text(
+                                text = "$shortModel  (${card.totalTrials} trials · ${card.totalDisagreedTrials} disagreed · ${card.coldFallbacks} cold)",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            val ngRet = card.ngramArm.retentionPct?.let { "${"%.1f".format(it)}%" } ?: "—"
+                            val llmRet = card.llmArm.retentionPct?.let { "${"%.1f".format(it)}%" } ?: "—"
+                            StatRow(
+                                "Overall retention (NG vs LLM)",
+                                "$ngRet (n=${card.ngramArm.commits})  vs  $llmRet (n=${card.llmArm.commits})",
+                            )
+                            val ngDis = card.ngramArm.disagreedRetentionPct?.let { "${"%.1f".format(it)}%" } ?: "—"
+                            val llmDis = card.llmArm.disagreedRetentionPct?.let { "${"%.1f".format(it)}%" } ?: "—"
+                            val liftStr = card.disagreedLiftPct?.let { " (${"%+.1f".format(it)}%)" } ?: ""
+                            StatRow(
+                                "Disagreements only (NG vs LLM)",
+                                "$ngDis (n=${card.ngramArm.disagreedCommits})  vs  $llmDis (n=${card.llmArm.disagreedCommits})$liftStr",
+                            )
+                            if (card.ngramArm.nextWordsShown + card.llmArm.nextWordsShown > 0) {
+                                val ngNw = card.ngramArm.nextWordAcceptPct?.let { "${"%.1f".format(it)}%" } ?: "—"
+                                val llmNw = card.llmArm.nextWordAcceptPct?.let { "${"%.1f".format(it)}%" } ?: "—"
+                                StatRow(
+                                    "Next-word accept (NG vs LLM)",
+                                    "$ngNw (${card.ngramArm.nextWordsAccepted}/${card.ngramArm.nextWordsShown})  vs  $llmNw (${card.llmArm.nextWordsAccepted}/${card.llmArm.nextWordsShown})",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. LLM Pipeline & Shadow A/B Telemetry Card
             if (engineMode != PredictionEngineMode.NGRAM_ONLY ||
                 sessionStats.shadowTotal > 0 ||
                 sessionStats.recentLlmEvalLatenciesMs.isNotEmpty() ||

@@ -1,6 +1,8 @@
 package dev.patrickgold.florisboard.ime.text.gestures
 
 import dev.patrickgold.florisboard.ime.core.Subtype
+import dev.patrickgold.florisboard.ime.nlp.AbArm
+import dev.patrickgold.florisboard.ime.nlp.AbSwipeDecision
 import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.PerfLogger
@@ -196,6 +198,82 @@ class LlmHybridGlideTest : FunSpec({
         snap.kvCacheReusePct!! shouldBeGreaterThan 47.0f
         snap.avgScoreWordsUs shouldBe 50f
         PerfLogger.formatSummaryReport(snap).contains("LLM wins=1") shouldBe true
+
+        InferenceDiagnostics.resetSessionStats()
+    }
+
+    test("Blind Randomized A/B flips arms per swipe and aggregates per-model scorecards") {
+        InferenceDiagnostics.resetSessionStats()
+        val keys = buildQwertyKeys()
+        val vocab = listOf("well", "we'll", "wall", "will")
+        val freqs = mapOf("well" to 235.0 / 255.0, "we'll" to 215.0 / 255.0, "wall" to 190.0 / 255.0, "will" to 225.0 / 255.0)
+        var nextFlip = false
+        var activeModel = "SmolLM2-135M"
+        var returnCold = false
+        val decisions = mutableListOf<AbSwipeDecision>()
+
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { vocab },
+            frequencyProvider = { _, w -> freqs[w] ?: 0.5 },
+            weightsProvider = {
+                StatisticalGlideTypingClassifier.ScoringWeights(llmWeight = 0.50f, randomizedAbMode = true)
+            },
+            llmTopCandidateScorer = { _, candidates ->
+                if (returnCold) null else FloatArray(candidates.size) { i ->
+                    when (candidates[i]) {
+                        "we'll" -> 9.0f
+                        "well" -> 1.0f
+                        else -> 0f
+                    }
+                }
+            },
+            abCoinFlip = { nextFlip },
+            abDecisionListener = { d ->
+                decisions.add(d)
+                InferenceDiagnostics.recordAbSwipeProposed(d)
+            },
+            activeModelLabelProvider = { activeModel },
+        )
+        classifier.setLayout(keys, Subtype.DEFAULT)
+        feedWordPath(classifier, keys, "well")
+
+        // Trial 1: coin=false (Arm A = NGRAM) -> returns "well", disagreed=true -> user backspaces it!
+        nextFlip = false
+        val armAResult = classifier.getSuggestions(4, gestureCompleted = true, previousWord = "think", contextText = "I think ")
+        armAResult.first() shouldBe "well"
+        InferenceDiagnostics.recordGlideCommit("well")
+        InferenceDiagnostics.recordGlideBackspaceUndo("well")
+
+        // Trial 2: coin=true (Arm B = LLM) -> returns "we'll", disagreed=true -> user keeps it!
+        nextFlip = true
+        val armBResult = classifier.getSuggestions(4, gestureCompleted = true, previousWord = "think", contextText = "I think ")
+        armBResult.first() shouldBe "we'll"
+        InferenceDiagnostics.recordGlideCommit("we'll")
+
+        // Trial 3: cold fallback -> counted separately, does not pollute Arm A or Arm B
+        returnCold = true
+        val coldResult = classifier.getSuggestions(4, gestureCompleted = true, previousWord = "think", contextText = "I think ")
+        coldResult.first() shouldBe "well"
+        InferenceDiagnostics.recordGlideCommit("well")
+
+        // Next-word A/B accept tracking
+        InferenceDiagnostics.recordNextWordAbShown(AbArm.LLM, activeModel, disagreed = true)
+        InferenceDiagnostics.recordNextWordAccepted()
+        InferenceDiagnostics.recordNextWordAbShown(AbArm.NGRAM, activeModel, disagreed = true)
+
+        val snap = InferenceDiagnostics.statsFlow.value
+        decisions.map { it.arm } shouldBe listOf(AbArm.NGRAM, AbArm.LLM, AbArm.COLD_FALLBACK)
+        val card = snap.abScorecards.single { it.modelLabel == "SmolLM2-135M" }
+        card.ngramArm.commits shouldBe 1
+        card.ngramArm.backspaces shouldBe 1
+        card.ngramArm.disagreedRetentionPct shouldBe 0f
+        card.llmArm.commits shouldBe 1
+        card.llmArm.backspaces shouldBe 0
+        card.llmArm.disagreedRetentionPct shouldBe 100f
+        card.disagreedLiftPct shouldBe 100f
+        card.coldFallbacks shouldBe 1
+        card.llmArm.nextWordAcceptPct shouldBe 100f
+        card.ngramArm.nextWordAcceptPct shouldBe 0f
 
         InferenceDiagnostics.resetSessionStats()
     }

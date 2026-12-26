@@ -27,6 +27,7 @@ import dev.patrickgold.florisboard.glideTypingManager
 import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.dictionary.DictionaryManager
 import dev.patrickgold.florisboard.ime.dictionary.UserDictionaryEntry
+import dev.patrickgold.florisboard.ime.nlp.AbArm
 import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.BenchmarkSummary
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
@@ -58,6 +59,7 @@ import org.k3lp.runtime.K3Content
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
 
 class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProvider {
     companion object {
@@ -88,6 +90,9 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
 
     val llmStatusFlow: StateFlow<LlmStatus>
         get() = llmPredictor.statusFlow
+
+    val activeLlmModelLabel: String
+        get() = llmPredictor.currentModelLabel
 
     private val wordDataByLanguage = guardedByLock { mutableMapOf<String, LinkedHashMap<String, Int>>() }
     private val wordListByLanguage = guardedByLock { mutableMapOf<String, List<String>>() }
@@ -263,7 +268,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     }
 
     fun scoreLlmCandidatesIfWarm(textBefore: String, candidates: Array<String>): FloatArray? {
-        if (prefs.llm.engineMode.get() != PredictionEngineMode.LLM_HYBRID) return null
+        val mode = prefs.llm.engineMode.get()
+        if (mode != PredictionEngineMode.LLM_HYBRID && mode != PredictionEngineMode.RANDOMIZED_AB) return null
         return llmPredictor.scoreCandidatesIfWarm(textBefore, candidates)
     }
 
@@ -369,44 +375,59 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 prevPrevWord = prevPrevWord,
             )
             val engineMode = prefs.llm.engineMode.get()
-            val nextWords = if (engineMode == PredictionEngineMode.LLM_HYBRID && llmPredictor.isReady) {
+            suspend fun computeLlmFusedNextWords(): List<String> {
                 val llmRaw = llmPredictor.predictNextWords(textBefore, 16)
-                if (llmRaw.isEmpty()) {
+                if (llmRaw.isEmpty()) return ngramNextWords
+                val fusedScores = LinkedHashMap<String, Float>()
+                for ((rawWord, logProb) in llmRaw) {
+                    val lowerKey = PersonalLanguageModel.normalizeApostrophe(rawWord).lowercase(locale)
+                    if (suppressed.contains(lowerKey)) continue
+                    val canonical = engine.canonicalWord(lowerKey)
+                        ?: if (engine.containsExact(rawWord)) rawWord else continue
+                    val llmBoost = (logProb + 10f).coerceIn(0f, 10f)
+                    val personalBoost = personalModel.getContextBoost(prevWord, canonical, prevPrevWord)
+                    val score = llmBoost * 0.65f + personalBoost * 1.15f
+                    val existing = fusedScores[canonical]
+                    if (existing == null || score > existing) {
+                        fusedScores[canonical] = score
+                    }
+                }
+                // Blend strong personal/bundled n-gram next-word habits so personal style stays respected
+                for ((rank, w) in ngramNextWords.withIndex()) {
+                    val personalBoost = personalModel.getContextBoost(prevWord, w, prevPrevWord)
+                    val ngramFallbackScore = personalBoost * 1.15f + (2.2f - rank * 0.35f)
+                    val existing = fusedScores[w]
+                    if (existing == null || ngramFallbackScore > existing) {
+                        fusedScores[w] = ngramFallbackScore
+                    }
+                }
+                return fusedScores.entries
+                    .sortedByDescending { it.value }
+                    .take(maxNext)
+                    .map { it.key }
+            }
+
+            val nextWords = when {
+                engineMode == PredictionEngineMode.LLM_HYBRID && llmPredictor.isReady -> {
+                    computeLlmFusedNextWords()
+                }
+                engineMode == PredictionEngineMode.RANDOMIZED_AB && llmPredictor.isReady -> {
+                    val llmNext = computeLlmFusedNextWords()
+                    val pickLlm = ThreadLocalRandom.current().nextBoolean()
+                    val disagreed = ngramNextWords.firstOrNull() != llmNext.firstOrNull()
+                    InferenceDiagnostics.recordNextWordAbShown(
+                        arm = if (pickLlm) AbArm.LLM else AbArm.NGRAM,
+                        modelLabel = llmPredictor.currentModelLabel,
+                        disagreed = disagreed,
+                    )
+                    if (pickLlm) llmNext else ngramNextWords
+                }
+                else -> {
+                    if (engineMode == PredictionEngineMode.SHADOW_AB && llmPredictor.isReady) {
+                        llmPredictor.precomputeContextAsync(textBefore)
+                    }
                     ngramNextWords
-                } else {
-                    val fusedScores = LinkedHashMap<String, Float>()
-                    for ((rawWord, logProb) in llmRaw) {
-                        val lowerKey = PersonalLanguageModel.normalizeApostrophe(rawWord).lowercase(locale)
-                        if (suppressed.contains(lowerKey)) continue
-                        val canonical = engine.canonicalWord(lowerKey)
-                            ?: if (engine.containsExact(rawWord)) rawWord else continue
-                        val llmBoost = (logProb + 10f).coerceIn(0f, 10f)
-                        val personalBoost = personalModel.getContextBoost(prevWord, canonical, prevPrevWord)
-                        val score = llmBoost * 0.65f + personalBoost * 1.15f
-                        val existing = fusedScores[canonical]
-                        if (existing == null || score > existing) {
-                            fusedScores[canonical] = score
-                        }
-                    }
-                    // Blend strong personal/bundled n-gram next-word habits so personal style stays respected
-                    for ((rank, w) in ngramNextWords.withIndex()) {
-                        val personalBoost = personalModel.getContextBoost(prevWord, w, prevPrevWord)
-                        val ngramFallbackScore = personalBoost * 1.15f + (2.2f - rank * 0.35f)
-                        val existing = fusedScores[w]
-                        if (existing == null || ngramFallbackScore > existing) {
-                            fusedScores[w] = ngramFallbackScore
-                        }
-                    }
-                    fusedScores.entries
-                        .sortedByDescending { it.value }
-                        .take(maxNext)
-                        .map { it.key }
                 }
-            } else {
-                if (engineMode == PredictionEngineMode.SHADOW_AB && llmPredictor.isReady) {
-                    llmPredictor.precomputeContextAsync(textBefore)
-                }
-                ngramNextWords
             }
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
             InferenceDiagnostics.recordTapTrace(

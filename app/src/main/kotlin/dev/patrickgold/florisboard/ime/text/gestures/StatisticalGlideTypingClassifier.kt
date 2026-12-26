@@ -22,12 +22,15 @@ import androidx.collection.SparseArrayCompat
 import androidx.collection.set
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.core.Subtype
+import dev.patrickgold.florisboard.ime.nlp.AbArm
+import dev.patrickgold.florisboard.ime.nlp.AbSwipeDecision
 import dev.patrickgold.florisboard.ime.nlp.GlideSwipeTrace
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.ScoredCandidateTrace
 import dev.patrickgold.florisboard.ime.nlp.latin.PredictionEngineMode
 import dev.patrickgold.florisboard.nlpManager
 import java.text.Normalizer
+import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -49,6 +52,9 @@ class StatisticalGlideTypingClassifier(
     private val traceListener: ((GlideSwipeTrace) -> Unit)? = null,
     private val llmTopCandidateScorer: ((String, Array<String>) -> FloatArray?)? = null,
     private val shadowComparisonCallback: ((String, List<ScoredCandidateTrace>, Float) -> Unit)? = null,
+    private val abCoinFlip: () -> Boolean = { ThreadLocalRandom.current().nextBoolean() },
+    private val abDecisionListener: ((AbSwipeDecision) -> Unit)? = null,
+    private val activeModelLabelProvider: () -> String = { "llm" },
 ) : GlideTypingClassifier {
 
     data class ScoringWeights(
@@ -57,6 +63,7 @@ class StatisticalGlideTypingClassifier(
         val turnCoverageWeight: Float = TURN_COVERAGE_WEIGHT,
         val acronymPenalty: Float = ACRONYM_GLIDE_PENALTY,
         val llmWeight: Float = 0f,
+        val randomizedAbMode: Boolean = false,
     ) {
         companion object {
             val Default = ScoringWeights()
@@ -82,11 +89,12 @@ class StatisticalGlideTypingClassifier(
                 contextBoostScale = (prefs.glide.contextBoostScalePercent.get().coerceIn(0, 200)) / 100f,
                 turnCoverageWeight = (prefs.glide.turnCoverageWeightPercent.get().coerceIn(0, 200)) / 100f,
                 acronymPenalty = (prefs.glide.acronymPenaltyPercent.get().coerceIn(0, 500)) / 100f,
-                llmWeight = if (engineMode == PredictionEngineMode.LLM_HYBRID) {
+                llmWeight = if (engineMode == PredictionEngineMode.LLM_HYBRID || engineMode == PredictionEngineMode.RANDOMIZED_AB) {
                     (prefs.llm.glideWeightPercent.get().coerceIn(0, 150)) / 100f
                 } else {
                     0f
                 },
+                randomizedAbMode = engineMode == PredictionEngineMode.RANDOMIZED_AB,
             )
         },
         traceListener = { trace -> InferenceDiagnostics.recordGlideTrace(trace) },
@@ -100,6 +108,8 @@ class StatisticalGlideTypingClassifier(
                 nlpManager.runShadowLlmGlideComparison(contextText, topTraces, weight)
             }
         },
+        abDecisionListener = { decision -> InferenceDiagnostics.recordAbSwipeProposed(decision) },
+        activeModelLabelProvider = { nlpManager.activeLlmModelLabel },
     )
 
     private val gesture = Gesture()
@@ -373,6 +383,17 @@ class StatisticalGlideTypingClassifier(
         } else {
             null
         }
+        // In Blind Randomized A/B mode on commit, always draw a fresh independent coin flip
+        if (weights.randomizedAbMode && gestureCompleted) {
+            return unCachedGetSuggestions(
+                maxSuggestionCount = maxSuggestionCount,
+                previousWord = normalizedPrev,
+                prevPrevWord = normalizedPrevPrev,
+                contextText = contextText,
+                weights = weights,
+                gestureCompleted = true,
+            )
+        }
         val lookupKey = SuggestionCacheKey(
             this.gesture,
             maxSuggestionCount,
@@ -418,10 +439,18 @@ class StatisticalGlideTypingClassifier(
         weights: ScoringWeights,
         gestureCompleted: Boolean,
     ): List<String> {
-        val startNs = if (traceListener != null) System.nanoTime() else 0L
-        val useLlmRerank = weights.llmWeight > 0f && llmTopCandidateScorer != null && !contextText.isNullOrBlank()
-        val runShadow = gestureCompleted && shadowComparisonCallback != null && !contextText.isNullOrBlank()
-        val poolLimit = if (useLlmRerank || runShadow) maxOf(maxSuggestionCount, LLM_RERANK_POOL_SIZE) else maxSuggestionCount
+        val startNs = if (traceListener != null || (weights.randomizedAbMode && gestureCompleted)) System.nanoTime() else 0L
+        val useRandomizedAb = weights.randomizedAbMode && gestureCompleted && weights.llmWeight > 0f &&
+            llmTopCandidateScorer != null && !contextText.isNullOrBlank()
+        val useLlmRerank = !weights.randomizedAbMode && weights.llmWeight > 0f &&
+            llmTopCandidateScorer != null && !contextText.isNullOrBlank()
+        val runShadow = !weights.randomizedAbMode && gestureCompleted && shadowComparisonCallback != null &&
+            !contextText.isNullOrBlank()
+        val poolLimit = if (useLlmRerank || useRandomizedAb || runShadow) {
+            maxOf(maxSuggestionCount, LLM_RERANK_POOL_SIZE)
+        } else {
+            maxSuggestionCount
+        }
         val collectTraces = traceListener != null || runShadow
 
         val candidates = ArrayList<String>(poolLimit + 1)
@@ -584,9 +613,73 @@ class StatisticalGlideTypingClassifier(
             shadowComparisonCallback?.invoke(contextText, candidateTraces.toList(), weights.llmWeight)
         }
 
-        // Optional LLM Hybrid top-K re-ranking (single O(1) JNI lookup against pre-evaluated logits)
+        // Optional Blind Randomized A/B (50/50 per-swipe flip between N-gram Arm A and LLM Arm B)
         val scorer = llmTopCandidateScorer
-        if (useLlmRerank && scorer != null && contextText != null && candidates.isNotEmpty()) {
+        if (useRandomizedAb && scorer != null && contextText != null && candidates.isNotEmpty()) {
+            val ngramTop1 = candidates[0]
+            val boosts = scorer.invoke(contextText, candidates.toTypedArray())
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000f
+            if (boosts == null || boosts.size != candidates.size) {
+                abDecisionListener?.invoke(
+                    AbSwipeDecision(
+                        timestampMs = System.currentTimeMillis(),
+                        modelLabel = activeModelLabelProvider(),
+                        arm = AbArm.COLD_FALLBACK,
+                        ngramTop1 = ngramTop1,
+                        llmTop1 = null,
+                        disagreed = false,
+                        glideMs = elapsedMs,
+                    )
+                )
+            } else {
+                val n = candidates.size
+                val llmScores = FloatArray(n) { i -> candidateScores[i] + weights.llmWeight * boosts[i] }
+                val order = IntArray(n) { it }
+                for (i in 1 until n) {
+                    val keyIdx = order[i]
+                    val keyScore = llmScores[keyIdx]
+                    var j = i - 1
+                    while (j >= 0 && llmScores[order[j]] < keyScore) {
+                        order[j + 1] = order[j]
+                        j--
+                    }
+                    order[j + 1] = keyIdx
+                }
+                val llmTop1 = candidates[order[0]]
+                val disagreed = !ngramTop1.equals(llmTop1, ignoreCase = true)
+                val pickLlm = abCoinFlip.invoke()
+                if (pickLlm) {
+                    val sortedCandidates = ArrayList<String>(n)
+                    val sortedTraces = candidateTraces?.let { ArrayList<ScoredCandidateTrace>(n) }
+                    for (idx in order) {
+                        val llmTerm = weights.llmWeight * boosts[idx]
+                        sortedCandidates.add(candidates[idx])
+                        if (candidateTraces != null && sortedTraces != null) {
+                            val t = candidateTraces[idx]
+                            sortedTraces.add(t.copy(totalScore = t.totalScore + llmTerm, llmBoostTerm = llmTerm))
+                        }
+                    }
+                    candidates.clear()
+                    candidates.addAll(sortedCandidates)
+                    if (candidateTraces != null && sortedTraces != null) {
+                        candidateTraces.clear()
+                        candidateTraces.addAll(sortedTraces)
+                    }
+                }
+                abDecisionListener?.invoke(
+                    AbSwipeDecision(
+                        timestampMs = System.currentTimeMillis(),
+                        modelLabel = activeModelLabelProvider(),
+                        arm = if (pickLlm) AbArm.LLM else AbArm.NGRAM,
+                        ngramTop1 = ngramTop1,
+                        llmTop1 = llmTop1,
+                        disagreed = disagreed,
+                        glideMs = (System.nanoTime() - startNs) / 1_000_000f,
+                    )
+                )
+            }
+        } else if (useLlmRerank && scorer != null && contextText != null && candidates.isNotEmpty()) {
+            // Optional LLM Hybrid top-K re-ranking (single O(1) JNI lookup against pre-evaluated logits)
             val boosts = scorer.invoke(contextText, candidates.toTypedArray())
             if (boosts != null && boosts.size == candidates.size) {
                 val n = candidates.size

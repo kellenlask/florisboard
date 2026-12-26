@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicReference
 enum class PredictionEngineMode {
     NGRAM_ONLY,
     LLM_HYBRID,
+    RANDOMIZED_AB,
     SHADOW_AB,
 }
 
@@ -132,6 +133,9 @@ class LlmPredictor(private val context: Context) {
 
     val isReady: Boolean
         get() = nativeHandle != 0L && _statusFlow.value is LlmStatus.Ready
+
+    val currentModelLabel: String
+        get() = loadedModelLabel
 
     fun updateStylePrefix(topPersonalWords: List<String>) {
         if (!prefs.llm.personalStylePriming.get()) {

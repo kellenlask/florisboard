@@ -16,14 +16,14 @@
 
 package dev.patrickgold.florisboard.app.settings.localization
 
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
@@ -116,21 +116,23 @@ fun LocalizationScreen() = FlorisScreen {
                 for (subtype in subtypes) {
                     val layoutLabel = AVAILABLE_FOUNDATION_LAYOUTS[subtype.layoutId] ?: subtype.layoutId
                     val isActive = subtype.id == activeSubtype.id
-                    @OptIn(ExperimentalFoundationApi::class)
                     Preference(
                         title = when (displayLanguageNamesIn) {
                             DisplayLanguageNamesIn.SYSTEM_LOCALE -> subtype.primaryLocale.displayName()
                             DisplayLanguageNamesIn.NATIVE_LOCALE -> subtype.primaryLocale.displayName(subtype.primaryLocale)
                         } + if (isActive) " ✓" else "",
                         summary = layoutLabel,
-                        modifier = Modifier.combinedClickable(
-                            onClick = {
-                                subtypeManager.switchToSubtypeById(subtype.id)
-                            },
-                            onLongClick = {
-                                chosenSubtypeToDelete = subtype
-                            },
-                        )
+                        onClick = {
+                            subtypeManager.switchToSubtypeById(subtype.id)
+                        },
+                        trailing = {
+                            IconButton(onClick = { chosenSubtypeToDelete = subtype }) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = stringRes(R.string.action__delete),
+                                )
+                            }
+                        },
                     )
                 }
             }

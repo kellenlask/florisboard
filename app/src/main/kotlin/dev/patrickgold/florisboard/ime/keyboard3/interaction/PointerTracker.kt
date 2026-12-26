@@ -40,6 +40,7 @@ import androidx.compose.ui.util.fastFold
 import androidx.compose.ui.util.fastForEach
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.glideTypingManager
+import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
 import dev.patrickgold.florisboard.ime.keyboard3.ImeController
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
 import dev.patrickgold.florisboard.ime.keyboard3.isTextLayer
@@ -48,6 +49,7 @@ import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchKey
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchKeyboard
 import dev.patrickgold.florisboard.ime.text.gestures.GlideTypingGesture
 import dev.patrickgold.florisboard.ime.text.gestures.GlideTypingManager
+import dev.patrickgold.florisboard.ime.text.gestures.SwipeAction
 import dev.patrickgold.florisboard.ime.text.key.KeyVariation
 import dev.patrickgold.jetpref.datastore.model.collectAsState
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +70,7 @@ import kotlinx.coroutines.withContext
 import org.k3lp.lib.text.K3String
 import org.k3lp.model.K3Model
 import org.k3lp.model.layer.K3LayerId
+import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.time.Duration
 
@@ -107,6 +110,13 @@ sealed interface TrackedPointer {
         override val downKey: TouchKey,
         val points: List<GlidePoint>,
     ) : TrackedPointer
+
+    data class SpaceBarCursor(
+        override val id: PointerId,
+        override val down: PointerInputChange,
+        override val downKey: TouchKey,
+        val lastAnchorX: Float,
+    ) : TrackedPointer
 }
 
 data class TrackedMultiTapSeq(
@@ -136,11 +146,17 @@ class PointerTracker(
     val glideEnabled: Boolean,
     val showSimplePopups: Boolean,
     val peekDistanceSqMin: Float,
+    val spaceBarCursorLeftEnabled: Boolean,
+    val spaceBarCursorRightEnabled: Boolean,
+    val spaceBarScrubDeadzonePx: Float,
+    val spaceBarScrubStepPx: Float,
 ) {
+    private val spaceBarCursorEnabled: Boolean
+        get() = spaceBarCursorLeftEnabled || spaceBarCursorRightEnabled
     companion object {
         private const val GLIDE_MAX_DETECT_TIME_MS = 500L
         private const val GLIDE_MIN_VELOCITY_PX_PER_MS = 0.08f
-        private const val GLIDE_KEY_WIDTH_FACTOR = 0.85f
+        private const val GLIDE_KEY_WIDTH_FACTOR = 0.72f
         private const val MAX_TRAIL_POINTS = 256
     }
 
@@ -153,6 +169,9 @@ class PointerTracker(
         field = MutableStateFlow(null)
 
     val trackedGlidePointer: StateFlow<TrackedPointer.Glide?>
+        field = MutableStateFlow(null)
+
+    val trackedSpaceBarCursorPointer: StateFlow<TrackedPointer.SpaceBarCursor?>
         field = MutableStateFlow(null)
 
     val fadingGlidePoints: StateFlow<List<GlidePoint>>
@@ -168,12 +187,17 @@ class PointerTracker(
         mutationGuard.withLock { action() }
     }
 
+    private fun isSpaceBarKey(key: TouchKey): Boolean {
+        return key.isSuitableForSpaceBarDisplayOverride ||
+            (key.attrs.output as? K3String)?.toText() == " "
+    }
+
     private fun isGlideAllowedForDownKey(downLayerId: K3LayerId, downKey: TouchKey): Boolean {
         if (!glideEnabled || !downLayerId.isTextLayer()) return false
         val state = imeController.snapshotState()
         if (state.editor.info.isRawInputEditor || state.flags.keyVariation == KeyVariation.PASSWORD) return false
         if (downKey.attrs.gap || downKey.attrs.layerId != null) return false
-        val outputStr = (downKey.attrs.output as? K3String)?.value ?: return false
+        val outputStr = (downKey.attrs.output as? K3String)?.toText() ?: return false
         return outputStr.length == 1 && outputStr[0].isLetter()
     }
 
@@ -183,6 +207,9 @@ class PointerTracker(
 
         trackedGlidePointer.value?.let {
             cancelGlide()
+        }
+        trackedSpaceBarCursorPointer.value?.let {
+            trackedSpaceBarCursorPointer.value = null
         }
         trackedPeekPointer.value?.let { trackedPointer ->
             if (trackedPointer.peekKey != null) {
@@ -269,7 +296,7 @@ class PointerTracker(
                         } else null,
                     )
                 } else LongPress.None,
-                repeatJob = if (downKey.isRepeatable) {
+                repeatJob = if (downKey.isRepeatable && !(isSpaceBarKey(downKey) && spaceBarCursorEnabled)) {
                     scope.launch {
                         delay(keyRepeatTimeout)
                         while (isActive) {
@@ -326,6 +353,29 @@ class PointerTracker(
     suspend fun handleMove(move: PointerInputChange, size: IntSize) {
         val nowMs = System.currentTimeMillis()
 
+        trackedSpaceBarCursorPointer.value?.takeIf { it.id == move.id }?.let { trackedCursor ->
+            val dx = move.position.x - trackedCursor.lastAnchorX
+            val steps = (dx / spaceBarScrubStepPx).toInt()
+            if (steps != 0) {
+                val moveRight = steps > 0
+                val allowed = if (moveRight) spaceBarCursorRightEnabled else spaceBarCursorLeftEnabled
+                if (allowed) {
+                    val action = if (moveRight) ImeActions.ArrowRight else ImeActions.ArrowLeft
+                    val count = abs(steps)
+                    imeController.updateState {
+                        repeat(count) {
+                            emit(action)
+                        }
+                    }
+                    interactionController.performFeedback(InteractionKind.KeyRepeat)
+                }
+                trackedSpaceBarCursorPointer.value = trackedCursor.copy(
+                    lastAnchorX = trackedCursor.lastAnchorX + steps * spaceBarScrubStepPx,
+                )
+            }
+            return
+        }
+
         trackedGlidePointer.value?.takeIf { it.id == move.id }?.let { trackedGlide ->
             val updatedPoints = ArrayList<GlidePoint>(trackedGlide.points.size + move.historical.size + 1)
             updatedPoints.addAll(trackedGlide.points)
@@ -377,6 +427,30 @@ class PointerTracker(
                         longPress = longPress.copy(extendedFocusedIndex = newFocusedIndex),
                     )
                 }
+            } else if (spaceBarCursorEnabled && isSpaceBarKey(trackedPointer.downKey)) {
+                val dx = move.position.x - trackedPointer.down.position.x
+                val dy = move.position.y - trackedPointer.down.position.y
+                if (abs(dx) >= spaceBarScrubDeadzonePx && abs(dx) > abs(dy)) {
+                    val moveRight = dx > 0f
+                    val allowed = if (moveRight) spaceBarCursorRightEnabled else spaceBarCursorLeftEnabled
+                    if (allowed) {
+                        trackedPointer.longPress.extendedJob?.cancel()
+                        trackedPointer.repeatJob?.cancel()
+                        cancelMultiTap()
+                        trackedOutputPointer.value = null
+                        val action = if (moveRight) ImeActions.ArrowRight else ImeActions.ArrowLeft
+                        imeController.updateState {
+                            emit(action)
+                        }
+                        interactionController.performFeedback(InteractionKind.KeyRepeat)
+                        trackedSpaceBarCursorPointer.value = TrackedPointer.SpaceBarCursor(
+                            id = move.id,
+                            down = trackedPointer.down,
+                            downKey = trackedPointer.downKey,
+                            lastAnchorX = move.position.x,
+                        )
+                    }
+                }
             } else if (pendingGlidePoints.isNotEmpty() && size.width > 0) {
                 move.historical.fastForEach { hist ->
                     pendingGlidePoints.add(GlidePoint(hist.position, nowMs))
@@ -422,10 +496,14 @@ class PointerTracker(
     context(scope: CoroutineScope)
     suspend fun handleUp(up: PointerInputChange, size: IntSize) {
         pendingGlidePoints.clear()
+        trackedSpaceBarCursorPointer.value?.takeIf { it.id == up.id }?.let {
+            trackedSpaceBarCursorPointer.value = null
+            return
+        }
         trackedGlidePointer.value?.takeIf { it.id == up.id }?.let { trackedGlide ->
             val nowMs = System.currentTimeMillis()
             val finalPoints = trackedGlide.points + GlidePoint(up.position, nowMs)
-            glideTypingManager.onGlideAddPoint(
+            glideTypingManager.onGlideAddFinalPoint(
                 GlideTypingGesture.Detector.Position(up.position.x, up.position.y)
             )
             glideTypingManager.onGlideComplete(
@@ -493,6 +571,11 @@ class PointerTracker(
     }
 
     suspend fun cancelNonPresent(changes: List<PointerInputChange>) {
+        trackedSpaceBarCursorPointer.value?.id?.let { id ->
+            if (changes.fastAll { it.id != id }) {
+                trackedSpaceBarCursorPointer.value = null
+            }
+        }
         trackedGlidePointer.value?.id?.let { id ->
             if (changes.fastAll { it.id != id }) {
                 cancelGlide()
@@ -511,6 +594,7 @@ class PointerTracker(
     }
 
     suspend fun cancelAll() {
+        trackedSpaceBarCursorPointer.value = null
         cancelGlide()
         cancelPeek()
         cancelOutput()
@@ -598,10 +682,22 @@ fun rememberPointerTracker(
 
     val glideEnabled by prefs.glide.enabled.collectAsState()
     val showSimplePopups by prefs.keyboard.popupEnabled.collectAsState()
+    val spaceBarSwipeLeft by prefs.gestures.spaceBarSwipeLeft.collectAsState()
+    val spaceBarSwipeRight by prefs.gestures.spaceBarSwipeRight.collectAsState()
+    val spaceBarCursorLeftEnabled = spaceBarSwipeLeft == SwipeAction.MOVE_CURSOR_LEFT
+    val spaceBarCursorRightEnabled = spaceBarSwipeRight == SwipeAction.MOVE_CURSOR_RIGHT
     // TODO make configurable
     val peekDistanceSqMin = with(density) { 30.dp.toPx().pow(2) }
+    val spaceBarScrubDeadzonePx = with(density) { 16.dp.toPx() }
+    val spaceBarScrubStepPx = with(density) { 11.dp.toPx() }
 
-    val pointerTracker = remember(touchKeyboard, glideEnabled, showSimplePopups) {
+    val pointerTracker = remember(
+        touchKeyboard,
+        glideEnabled,
+        showSimplePopups,
+        spaceBarCursorLeftEnabled,
+        spaceBarCursorRightEnabled,
+    ) {
         PointerTracker(
             touchKeyboard = touchKeyboard,
             imeController = imeController,
@@ -610,6 +706,10 @@ fun rememberPointerTracker(
             glideEnabled = glideEnabled,
             showSimplePopups = showSimplePopups,
             peekDistanceSqMin = peekDistanceSqMin,
+            spaceBarCursorLeftEnabled = spaceBarCursorLeftEnabled,
+            spaceBarCursorRightEnabled = spaceBarCursorRightEnabled,
+            spaceBarScrubDeadzonePx = spaceBarScrubDeadzonePx,
+            spaceBarScrubStepPx = spaceBarScrubStepPx,
         )
     }
 

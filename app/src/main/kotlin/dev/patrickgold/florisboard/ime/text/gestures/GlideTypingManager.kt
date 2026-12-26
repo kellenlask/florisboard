@@ -21,6 +21,7 @@ import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchLayer
 import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.latin.PersonalLanguageModel
 import dev.patrickgold.florisboard.inferFlorisApplication
 import dev.patrickgold.florisboard.nlpManager
 import dev.patrickgold.florisboard.subtypeManager
@@ -53,6 +54,8 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val classifierMutex = Mutex()
     private val glideTypingClassifier = StatisticalGlideTypingClassifier(context)
+    private var lastGlideKeys: List<GlideKey> = emptyList()
+    private var lastSubtype: Subtype? = null
     private var previewJob: Job? = null
     private var lastTime = System.currentTimeMillis()
 
@@ -89,6 +92,15 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
         }
     }
 
+    fun onGlideAddFinalPoint(point: GlideTypingGesture.Detector.Position) {
+        val normalized = GlideTypingGesture.Detector.Position(point.x, point.y)
+        scope.launch {
+            classifierMutex.withLock {
+                glideTypingClassifier.addGesturePoint(normalized, force = true)
+            }
+        }
+    }
+
     /**
      * Updates the layout of the internal gesture classifier from a `keyboard3` [TouchLayer]
      * and the current keyboard pixel dimensions.
@@ -105,7 +117,7 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
         val glideKeys = buildList {
             for (touchKey in touchLayer.keys) {
                 if (touchKey.attrs.gap || touchKey.attrs.layerId != null) continue
-                val outputStr = (touchKey.attrs.output as? K3String)?.value ?: continue
+                val outputStr = (touchKey.attrs.output as? K3String)?.toText() ?: continue
                 if (outputStr.length == 1) {
                     val ch = outputStr[0].lowercaseChar()
                     if (ch.isLetter()) {
@@ -123,10 +135,29 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
             }
         }
         if (glideKeys.isNotEmpty()) {
+            lastGlideKeys = glideKeys
+            lastSubtype = subtype
             scope.launch {
                 classifierMutex.withLock {
                     glideTypingClassifier.setLayout(glideKeys, subtype)
                 }
+            }
+        }
+    }
+
+    fun refreshDictionary() {
+        val subtype = lastSubtype ?: subtypeManager.activeSubtype
+        scope.launch {
+            classifierMutex.withLock {
+                glideTypingClassifier.setWordData(subtype)
+            }
+        }
+    }
+
+    fun onLanguageModelUpdated() {
+        scope.launch {
+            classifierMutex.withLock {
+                glideTypingClassifier.invalidateSuggestionCache()
             }
         }
     }
@@ -144,6 +175,9 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
         commit: Boolean,
         callback: (Boolean) -> Unit,
     ): Job {
+        val prevWord = PersonalLanguageModel.extractPreviousWordForGlide(
+            imeController.snapshotState().content.surroundingText.textBefore
+        )
         return scope.launch(Dispatchers.Default) {
             val suggestions = classifierMutex.withLock {
                 if (!glideTypingClassifier.ready) {
@@ -154,7 +188,7 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
                     callback.invoke(false)
                     return@launch
                 }
-                glideTypingClassifier.getSuggestions(MAX_SUGGESTION_COUNT, commit).also {
+                glideTypingClassifier.getSuggestions(MAX_SUGGESTION_COUNT, commit, prevWord).also {
                     callback.invoke(true)
                 }
             }

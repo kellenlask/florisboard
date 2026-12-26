@@ -57,7 +57,7 @@ data class InteractionTimingOptions(
         val Default = InteractionTimingOptions(
             keyRepeatTimeout = 300.milliseconds,
             keyRepeatDelay = 50.milliseconds,
-            longPressTimeout = 300.milliseconds,
+            longPressTimeout = 100.milliseconds,
             multiTapTimeout = 800.milliseconds,
             multiPressTimeout = 300.milliseconds,
             doubleTapTimeout = 300.milliseconds,

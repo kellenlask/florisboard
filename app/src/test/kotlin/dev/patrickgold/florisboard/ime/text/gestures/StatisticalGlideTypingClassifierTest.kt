@@ -110,7 +110,7 @@ class StatisticalGlideTypingClassifierTest : FunSpec({
             wordProvider = { enWords.keys.toList() },
             frequencyProvider = { _, w -> (enWords[w] ?: 1) / 255.0 },
         )
-        classifier.setLayout(qwertyLayout, Subtype.DEFAULT_ENGLISH)
+        classifier.setLayout(qwertyLayout, Subtype.PRESET_ENGLISH)
 
         val helloCandidates = simulateSwipe(classifier, qwertyLayout, "helo")
         helloCandidates.first() shouldBe "hello"
@@ -137,7 +137,7 @@ class StatisticalGlideTypingClassifierTest : FunSpec({
             wordProvider = { esWords.keys.toList() },
             frequencyProvider = { _, w -> (esWords[w] ?: 1) / 255.0 },
         )
-        classifier.setLayout(spanishLayout, Subtype.DEFAULT_SPANISH)
+        classifier.setLayout(spanishLayout, Subtype.PRESET_SPANISH)
 
         simulateSwipe(classifier, spanishLayout, "mañana").first() shouldBe "mañana"
         simulateSwipe(classifier, spanishLayout, "niño").first() shouldBe "niño"
@@ -159,7 +159,7 @@ class StatisticalGlideTypingClassifierTest : FunSpec({
             wordProvider = { frWords.keys.toList() },
             frequencyProvider = { _, w -> (frWords[w] ?: 1) / 255.0 },
         )
-        classifier.setLayout(azertyLayout, Subtype.DEFAULT_FRENCH)
+        classifier.setLayout(azertyLayout, Subtype.PRESET_FRENCH)
 
         simulateSwipe(classifier, azertyLayout, "francais").first() shouldBe "français"
         simulateSwipe(classifier, azertyLayout, "coeur").first() shouldBe "cœur"
@@ -167,5 +167,50 @@ class StatisticalGlideTypingClassifierTest : FunSpec({
         simulateSwipe(classifier, azertyLayout, "etre") shouldContain "être"
         simulateSwipe(classifier, azertyLayout, "deja").first() shouldBe "déjà"
         simulateSwipe(classifier, azertyLayout, "aujourdhui").first() shouldBe "aujourd'hui"
+    }
+
+    test("Newly added user dictionary words appear in glide typing after setWordData refresh") {
+        val dynamicWords = linkedMapOf(
+            "hello" to 240,
+            "keller" to 180,
+            "world" to 251,
+        )
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { dynamicWords.keys.toList() },
+            frequencyProvider = { _, w -> (dynamicWords[w] ?: 1) / 255.0 },
+        )
+        classifier.setLayout(qwertyLayout, Subtype.PRESET_ENGLISH)
+
+        // Before adding "Kellen", it is not returned
+        simulateSwipe(classifier, qwertyLayout, "kellen").contains("Kellen") shouldBe false
+
+        // Simulate adding "Kellen" to the user dictionary and refreshing word data
+        dynamicWords["Kellen"] = 220
+        classifier.setWordData(Subtype.PRESET_ENGLISH)
+
+        simulateSwipe(classifier, qwertyLayout, "kellen").first() shouldBe "Kellen"
+    }
+
+    test("Turning-point precision distinguishes deliberate detours from higher-frequency subsequence impostors") {
+        val words = mapOf(
+            "sir" to 250,
+            "zephyr" to 145,
+            "bean" to 245,
+            "began" to 190,
+            "sand" to 245,
+            "stand" to 200,
+            "tick" to 245,
+            "think" to 205,
+        )
+        val classifier = StatisticalGlideTypingClassifier(
+            wordProvider = { words.keys.toList() },
+            frequencyProvider = { _, w -> (words[w] ?: 1) / 255.0 },
+        )
+        classifier.setLayout(qwertyLayout, Subtype.PRESET_ENGLISH)
+
+        simulateSwipe(classifier, qwertyLayout, "zephyr").first() shouldBe "zephyr"
+        simulateSwipe(classifier, qwertyLayout, "began").first() shouldBe "began"
+        simulateSwipe(classifier, qwertyLayout, "stand").first() shouldBe "stand"
+        simulateSwipe(classifier, qwertyLayout, "think").first() shouldBe "think"
     }
 })

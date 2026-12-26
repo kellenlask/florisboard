@@ -19,6 +19,7 @@ package dev.patrickgold.florisboard.ime.nlp
 import android.content.Context
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Assignment
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Link
@@ -113,6 +114,22 @@ data class WordSuggestionCandidate(
     override val sourceProvider: SuggestionProvider? = null,
 ) : SuggestionCandidate {
     override val icon: ImageVector? = null
+}
+
+/**
+ * Candidate chip shown when the user types an unknown word, allowing one-tap addition
+ * to the KBoard user dictionary.
+ */
+data class AddWordSuggestionCandidate(
+    val word: String,
+    override val sourceProvider: SuggestionProvider? = null,
+) : SuggestionCandidate {
+    override val text: CharSequence = word
+    override val secondaryText: CharSequence? = null
+    override val confidence: Double = 0.0
+    override val isEligibleForAutoCommit: Boolean = false
+    override val isEligibleForUserRemoval: Boolean = false
+    override val icon: ImageVector = Icons.Default.Add
 }
 
 /**

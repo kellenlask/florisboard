@@ -18,6 +18,7 @@ import dev.patrickgold.florisboard.ime.text.key.KeyCode
 package dev.patrickgold.florisboard.ime.keyboard3
 
 import android.icu.text.BreakIterator
+import android.text.InputType
 import android.text.TextUtils
 import android.view.KeyEvent
 import android.view.inputmethod.InputConnection
@@ -45,8 +46,11 @@ import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchModelCache
 import dev.patrickgold.florisboard.ime.keyboard3.touch.TouchModelOptions
 import dev.patrickgold.florisboard.ime.media.emoji.EmojiSuggestionType
 import dev.patrickgold.florisboard.ime.nlp.BreakIterators
+import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.ClipboardSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.latin.PersonalLanguageModel
 import dev.patrickgold.florisboard.ime.text.key.KeyVariation
 import dev.patrickgold.florisboard.lib.FlorisLocale
 import dev.patrickgold.florisboard.lib.devtools.flogDebug
@@ -98,6 +102,15 @@ class ImeController(
     private var emitInterceptor = AtomicReference<EmitInterceptor?>(null)
     private var lastGestureCommitLength: Int = 0
     private var lastGestureHadLeadingSpace: Boolean = false
+    private var lastGestureCommittedWord: String? = null
+    private var lastGesturePrevWord: String? = null
+
+    private fun clearLastGestureCommit() {
+        lastGestureCommitLength = 0
+        lastGestureHadLeadingSpace = false
+        lastGestureCommittedWord = null
+        lastGesturePrevWord = null
+    }
     private val nlpManagerOrNull
         get() = try {
             FlorisApplication.getHack().nlpManager.value
@@ -336,9 +349,15 @@ class ImeController(
             )
             resetContent(initialSelection, initialSurrounding)
             expectedContentQueue.clear()
-            lastGestureCommitLength = 0
-            lastGestureHadLeadingSpace = false
+            clearLastGestureCommit()
             refreshNlpSuggestions()
+        }
+
+        private fun isLearningAllowed(): Boolean {
+            if (state.flags.isIncognitoMode) return false
+            if (state.editor.info.isRawInputEditor) return false
+            if (state.editor.info.imeOptions.flagNoPersonalizedLearning) return false
+            return state.flags.keyVariation == KeyVariation.NORMAL
         }
 
         fun handleUpdateSelection(newSelection: K3TextRange) {
@@ -347,8 +366,7 @@ class ImeController(
                 flogDebug { "DEDUPLICATED!!1" }
                 return
             }
-            lastGestureCommitLength = 0
-            lastGestureHadLeadingSpace = false
+            clearLastGestureCommit()
             resetContent(newSelection, state.editor.getSurroundingText(50, 10))
             expectedContentQueue.push(state.content)
             refreshNlpSuggestions()
@@ -364,9 +382,41 @@ class ImeController(
         }
 
         override fun emitText(value: K3String) {
-            lastGestureCommitLength = 0
-            lastGestureHadLeadingSpace = false
-            super.emitText(value)
+            val hadRecentGestureCommit = lastGestureCommitLength > 0
+            clearLastGestureCommit()
+
+            val rawText = value.toText()
+            if (
+                !hadRecentGestureCommit &&
+                isLearningAllowed() &&
+                state.content.selection.isCollapsed() &&
+                rawText.isNotEmpty() &&
+                (rawText[0].isWhitespace() || rawText[0] in ".,!?;:)")
+            ) {
+                PersonalLanguageModel.extractCompletedWordAndPrev(state.content.surroundingText.textBefore)
+                    ?.let { (prevWord, completedWord) ->
+                        nlpManagerOrNull?.recordWordCommitted(
+                            subtype = subtypeManager.activeSubtype,
+                            word = completedWord,
+                            previousWord = prevWord,
+                            weight = 1.0f,
+                            isPrivateSession = false,
+                        )
+                    }
+            }
+
+            val effectiveValue = if (
+                hadRecentGestureCommit &&
+                !state.editor.info.isRawInputEditor &&
+                state.content.selection.isCollapsed() &&
+                shouldInsertLeadingSpace(state.content.surroundingText.textBefore, rawText)
+            ) {
+                " $rawText".asK3String()
+            } else {
+                value
+            }
+
+            super.emitText(effectiveValue)
             expectedContentQueue.push(state.content)
             reevaluateInputShiftState()
             refreshNlpSuggestions()
@@ -484,14 +534,22 @@ class ImeController(
                 !state.editor.info.isRawInputEditor
             ) {
                 val deleteCount = lastGestureCommitLength
-                lastGestureCommitLength = 0
-                lastGestureHadLeadingSpace = false
+                val rejectedWord = lastGestureCommittedWord
+                val rejectedPrev = lastGesturePrevWord
+                clearLastGestureCommit()
+                if (rejectedWord != null && isLearningAllowed()) {
+                    nlpManagerOrNull?.undoWordCommitted(
+                        subtype = subtypeManager.activeSubtype,
+                        word = rejectedWord,
+                        previousWord = rejectedPrev,
+                        weight = 1.0f,
+                    )
+                }
                 replaceCharactersBeforeCursor(deleteCount, "")
                 nlpManagerOrNull?.clearSuggestions()
                 return
             }
-            lastGestureCommitLength = 0
-            lastGestureHadLeadingSpace = false
+            clearLastGestureCommit()
             super.emitBackspace()
             expectedContentQueue.push(state.content)
             reevaluateInputShiftState()
@@ -499,8 +557,7 @@ class ImeController(
         }
 
         override fun emitEnter() {
-            lastGestureCommitLength = 0
-            lastGestureHadLeadingSpace = false
+            clearLastGestureCommit()
             val info = state.editor.info
             val isShiftPressed = false // TODO inputEventDispatcher.isPressed(KeyCode.SHIFT)
             if (info.imeOptions.flagNoEnterAction || info.inputAttributes.flagTextMultiLine && isShiftPressed) {
@@ -533,8 +590,7 @@ class ImeController(
         }
 
         fun emitForwardDelete() {
-            lastGestureCommitLength = 0
-            lastGestureHadLeadingSpace = false
+            clearLastGestureCommit()
             // TODO request additional text if too low on context length
             if (state.content.selection.isNotCollapsed()) {
                 emitBackspace()
@@ -563,6 +619,20 @@ class ImeController(
             }
             when (candidate) {
                 is ClipboardSuggestionCandidate -> emitClipboardItem(candidate.clipboardItem)
+                is AddWordSuggestionCandidate -> {
+                    nlpManagerOrNull?.clearSuggestions()
+                    try {
+                        val ctx = FlorisApplication.getHack()
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            android.widget.Toast.makeText(
+                                ctx,
+                                "Added \"${candidate.word}\" to dictionary",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
                 else -> emitCompletion(candidate)
             }
         }
@@ -599,6 +669,7 @@ class ImeController(
             if (rawWord.isEmpty() || state.editor.info.isRawInputEditor) return false
             val casedWord = fixCase(rawWord, state.flags.inputShiftState)
             val textBefore = state.content.surroundingText.textBefore
+            val prevWord = PersonalLanguageModel.extractPreviousWordForGlide(textBefore)
             val needsLeadingSpace = state.content.selection.isCollapsed() &&
                 shouldInsertLeadingSpace(textBefore, casedWord)
             val textToEmit = if (needsLeadingSpace) " $casedWord" else casedWord
@@ -607,6 +678,17 @@ class ImeController(
             expectedContentQueue.push(state.content)
             lastGestureCommitLength = textToEmit.length
             lastGestureHadLeadingSpace = needsLeadingSpace
+            lastGestureCommittedWord = rawWord
+            lastGesturePrevWord = prevWord
+            if (isLearningAllowed()) {
+                nlpManagerOrNull?.recordWordCommitted(
+                    subtype = subtypeManager.activeSubtype,
+                    word = rawWord,
+                    previousWord = prevWord,
+                    weight = 1.0f,
+                    isPrivateSession = false,
+                )
+            }
             reevaluateInputShiftState()
             return true
         }
@@ -618,34 +700,103 @@ class ImeController(
             if (lastGestureCommitLength > 0 && state.content.selection.isCollapsed()) {
                 val replacement = if (lastGestureHadLeadingSpace) " $text" else text
                 val countToReplace = lastGestureCommitLength
+                val wrongWord = lastGestureCommittedWord
+                val prevWord = lastGesturePrevWord
                 replaceCharactersBeforeCursor(countToReplace, replacement)
                 lastGestureCommitLength = replacement.length
+                lastGestureCommittedWord = text
+                if (isLearningAllowed()) {
+                    if (wrongWord != null && !wrongWord.equals(text, ignoreCase = true)) {
+                        nlpManagerOrNull?.undoWordCommitted(
+                            subtype = subtypeManager.activeSubtype,
+                            word = wrongWord,
+                            previousWord = prevWord,
+                            weight = 1.0f,
+                        )
+                    }
+                    nlpManagerOrNull?.recordWordCommitted(
+                        subtype = subtypeManager.activeSubtype,
+                        word = text,
+                        previousWord = prevWord,
+                        weight = 2.5f,
+                        isPrivateSession = false,
+                    )
+                }
                 nlpManagerOrNull?.clearSuggestions()
                 return true
             }
 
+            val prevWord = PersonalLanguageModel.extractPreviousWordBeforeActive(
+                state.content.surroundingText.textBefore
+            )
             val composition = state.content.composition
             if (composition != null && composition.isNotCollapsed() && state.content.selection.isCollapsed()) {
                 val countToReplace = (state.content.selection.min - composition.min).coerceAtLeast(0)
                 if (countToReplace > 0) {
                     replaceCharactersBeforeCursor(countToReplace, text)
-                    lastGestureCommitLength = 0
-                    lastGestureHadLeadingSpace = false
+                    clearLastGestureCommit()
+                    if (isLearningAllowed()) {
+                        nlpManagerOrNull?.recordWordCommitted(
+                            subtype = subtypeManager.activeSubtype,
+                            word = text,
+                            previousWord = prevWord,
+                            weight = 1.5f,
+                            isPrivateSession = false,
+                        )
+                    }
                     nlpManagerOrNull?.clearSuggestions()
                     return true
                 }
             }
 
+            if (state.content.selection.isCollapsed()) {
+                val textBefore = state.content.surroundingText.textBefore
+                var wordChars = 0
+                while (wordChars < textBefore.length) {
+                    val ch = textBefore[textBefore.length - 1 - wordChars]
+                    if (ch.isLetter() || ch == '\'' || ch == '’') {
+                        wordChars++
+                    } else {
+                        break
+                    }
+                }
+                if (wordChars > 0) {
+                    replaceCharactersBeforeCursor(wordChars, text)
+                    clearLastGestureCommit()
+                    if (isLearningAllowed()) {
+                        nlpManagerOrNull?.recordWordCommitted(
+                            subtype = subtypeManager.activeSubtype,
+                            word = text,
+                            previousWord = prevWord,
+                            weight = 1.5f,
+                            isPrivateSession = false,
+                        )
+                    }
+                    nlpManagerOrNull?.clearSuggestions()
+                    return true
+                }
+            }
+
+            // Next-word prediction insertion (no active word being replaced)
             val textBefore = state.content.surroundingText.textBefore
             val needsLeadingSpace = state.content.selection.isCollapsed() &&
                 shouldInsertLeadingSpace(textBefore, text)
-            val textToEmit = if (needsLeadingSpace) " $text" else text
+            val trailingSpace = if (candidate is WordSuggestionCandidate && !text.endsWith(" ")) " " else ""
+            val textToEmit = (if (needsLeadingSpace) " $text" else text) + trailingSpace
             super.emitText(textToEmit.asK3String())
             expectedContentQueue.push(state.content)
-            lastGestureCommitLength = 0
-            lastGestureHadLeadingSpace = false
+            clearLastGestureCommit()
+            if (isLearningAllowed()) {
+                nlpManagerOrNull?.recordWordCommitted(
+                    subtype = subtypeManager.activeSubtype,
+                    word = text,
+                    previousWord = prevWord,
+                    weight = 1.5f,
+                    isPrivateSession = false,
+                )
+            }
             reevaluateInputShiftState()
-            nlpManagerOrNull?.clearSuggestions()
+            refreshNlpSuggestions()
             return true
         }
 
@@ -675,7 +826,10 @@ class ImeController(
 
         private fun refreshNlpSuggestions() {
             val nlp = nlpManagerOrNull ?: return
-            if (!state.flags.isComposingEnabled && !nlp.isSuggestionOn()) {
+            if (state.editor.info.isRawInputEditor ||
+                state.flags.keyVariation == KeyVariation.PASSWORD ||
+                !nlp.isSuggestionOn()
+            ) {
                 nlp.clearSuggestions()
                 return
             }
@@ -831,7 +985,23 @@ private class ExpectedContentQueue {
 }
 
 fun K3Content.cursorCapsMode(inputAttributes: InputAttributes): InputAttributes.CapsMode {
+    if (selection.min > 0 && surroundingText.textBefore.isEmpty()) {
+        return InputAttributes.CapsMode.NONE
+    }
+    val effectiveFlags = when {
+        inputAttributes.capsMode != InputAttributes.CapsMode.NONE -> inputAttributes.raw
+        inputAttributes.type == InputAttributes.Type.TEXT && inputAttributes.variation !in setOf(
+            InputAttributes.Variation.PASSWORD,
+            InputAttributes.Variation.VISIBLE_PASSWORD,
+            InputAttributes.Variation.WEB_PASSWORD,
+            InputAttributes.Variation.EMAIL_ADDRESS,
+            InputAttributes.Variation.WEB_EMAIL_ADDRESS,
+            InputAttributes.Variation.URI,
+            InputAttributes.Variation.FILTER,
+        ) -> inputAttributes.raw or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        else -> inputAttributes.raw
+    }
     return InputAttributes.CapsMode.fromFlags(
-        TextUtils.getCapsMode(surroundingText.textBefore, surroundingText.textBefore.length, inputAttributes.raw)
+        TextUtils.getCapsMode(surroundingText.textBefore, surroundingText.textBefore.length, effectiveFlags)
     )
 }

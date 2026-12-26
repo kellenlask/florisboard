@@ -198,6 +198,34 @@ interface SuggestionProvider : NlpProvider {
     suspend fun getFrequencyForWord(subtype: Subtype, word: String): Double
 
     /**
+     * Returns an additive log-likelihood boost for [word] given personal usage frequency
+     * and optional [previousWord] bigram context.
+     */
+    suspend fun getContextBoostForWord(subtype: Subtype, previousWord: String?, word: String): Float = 0f
+
+    /**
+     * Records a committed word (and optional preceding word) into the local personal language model
+     * unless [isPrivateSession] is true.
+     */
+    suspend fun recordWordCommitted(
+        subtype: Subtype,
+        word: String,
+        previousWord: String?,
+        weight: Float = 1.0f,
+        isPrivateSession: Boolean = false,
+    ) {}
+
+    /**
+     * Undoes a recently recorded word (e.g. when the user immediately backspaces or replaces a glide commit).
+     */
+    suspend fun undoWordCommitted(
+        subtype: Subtype,
+        word: String,
+        previousWord: String?,
+        weight: Float = 1.0f,
+    ) {}
+
+    /**
      * When initializing composing text given a new context, the suggestion engine determines the composing range.
      * The default behavior gets the last word according to the current subtype's primaryLocale.
      * @param subtype The current subtype used to determine word or character boundary.

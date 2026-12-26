@@ -113,8 +113,8 @@ sealed class ImeWindowConstraints(rootInsets: ImeInsets.Root) {
                 ImeFormFactor.Type.LARGE_TABLET,
                 ImeFormFactor.Type.TABLET_LANDSCAPE -> 0.27f
                 ImeFormFactor.Type.TABLET_PORTRAIT -> 0.17f
-                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.35f
-                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.16f
+                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.26f
+                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.13f
             }
             (baselineScreen.height * factor).coerceAtMost(rootBounds.height)
         }
@@ -135,8 +135,8 @@ sealed class ImeWindowConstraints(rootInsets: ImeInsets.Root) {
                 ImeFormFactor.Type.LARGE_TABLET,
                 ImeFormFactor.Type.TABLET_LANDSCAPE -> 0.35f
                 ImeFormFactor.Type.TABLET_PORTRAIT -> 0.22f
-                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.47f
-                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.26f
+                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.36f
+                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.19f
             }
             (baselineScreen.height * factor).coerceIn(minKeyboardHeight, maxKeyboardHeight)
         }
@@ -275,8 +275,8 @@ sealed class ImeWindowConstraints(rootInsets: ImeInsets.Root) {
                 ImeFormFactor.Type.LARGE_TABLET -> 0.25f
                 ImeFormFactor.Type.TABLET_LANDSCAPE -> 0.30f
                 ImeFormFactor.Type.TABLET_PORTRAIT -> 0.18f
-                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.28f
-                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.20f
+                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.24f
+                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.13f
             }
             (baselineScreen.height * factor).coerceAtMost(rootBounds.height)
         }
@@ -297,8 +297,8 @@ sealed class ImeWindowConstraints(rootInsets: ImeInsets.Root) {
                 ImeFormFactor.Type.LARGE_TABLET,
                 ImeFormFactor.Type.TABLET_LANDSCAPE -> 0.35f
                 ImeFormFactor.Type.TABLET_PORTRAIT -> 0.22f
-                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.45f
-                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.22f
+                ImeFormFactor.Type.PHONE_LANDSCAPE -> 0.35f
+                ImeFormFactor.Type.PHONE_PORTRAIT -> 0.18f
             }
             (baselineScreen.height * factor).coerceIn(minKeyboardHeight, maxKeyboardHeight)
         }

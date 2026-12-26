@@ -173,9 +173,9 @@ fun KeyboardScreen() {
                     prefs.keyboard.longPressTimeout,
                     shapes = ListItemDefaults.segmentedShapes(0, count),
                     title = stringRes(R.string.pref__keyboard__long_press_timeout__label),
-                    min = 100,
+                    min = 10,
                     max = 700,
-                    stepIncrement = 50,
+                    stepIncrement = 10,
                     systemTimeout = systemTimingOptions.longPressTimeout,
                 )
                 SwitchPreference(

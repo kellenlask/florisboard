@@ -42,7 +42,7 @@ private val LocalResourcesContext = staticCompositionLocalOf<Context> {
 }
 
 private val LocalAppNameString = staticCompositionLocalOf {
-    "FlorisBoard"
+    "KBoard"
 }
 
 val LocalLocalizedDateTimeFormatter = staticCompositionLocalOf {

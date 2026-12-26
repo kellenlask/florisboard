@@ -170,6 +170,7 @@ fun ImeKeyboardBox(
         val trackedOutputPointer by pointerTracker.trackedOutputPointer.collectAsState()
         val trackedPeekPointer by pointerTracker.trackedPeekPointer.collectAsState()
         val trackedGlidePointer by pointerTracker.trackedGlidePointer.collectAsState()
+        val trackedSpaceBarCursorPointer by pointerTracker.trackedSpaceBarCursorPointer.collectAsState()
         val fadingGlidePoints by pointerTracker.fadingGlidePoints.collectAsState()
         val trackedMultiTapSeq by pointerTracker.trackedMultiTapSeq.collectAsState()
 
@@ -262,6 +263,7 @@ fun ImeKeyboardBox(
                 val isPressed by remember {
                     derivedStateOf {
                         trackedOutputPointer?.downKey == touchKey ||
+                            trackedSpaceBarCursorPointer?.downKey == touchKey ||
                             trackedPeekPointer?.let {
                                 it.peekKey == touchKey || it.downKey.isShiftKey && touchKey.isShiftKey
                             } == true

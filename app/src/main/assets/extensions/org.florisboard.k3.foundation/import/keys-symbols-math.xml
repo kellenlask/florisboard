@@ -1,0 +1,273 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE keys>
+<keys>
+    <!-- Symbol-2 typography, legal, trademark, bullets & arrows -->
+    <key id="bullet" output="•"
+         longPressKeyIds="white-bullet black-square white-square black-star white-star check-mark cross-mark"
+         longPressDefaultKeyId="white-bullet" />
+    <key id="white-bullet" output="◦" />
+    <key id="black-square" output="▪" />
+    <key id="white-square" output="▫" />
+    <key id="black-star" output="★" />
+    <key id="white-star" output="☆" />
+    <key id="check-mark" output="✓" />
+    <key id="cross-mark" output="✗" />
+
+    <key id="section" output="§"
+         longPressKeyIds="pilcrow dagger double-dagger numero-sign"
+         longPressDefaultKeyId="pilcrow" />
+    <key id="pilcrow" output="¶"
+         longPressKeyIds="section dagger double-dagger numero-sign"
+         longPressDefaultKeyId="section" />
+    <key id="dagger" output="†"
+         longPressKeyIds="double-dagger section pilcrow numero-sign permille care-of"
+         longPressDefaultKeyId="double-dagger" />
+    <key id="double-dagger" output="‡" />
+
+    <key id="copyright" output="©"
+         longPressKeyIds="sound-copyright registered trademark servicemark"
+         longPressDefaultKeyId="sound-copyright" />
+    <key id="registered" output="®"
+         longPressKeyIds="copyright trademark servicemark sound-copyright"
+         longPressDefaultKeyId="copyright" />
+    <key id="trademark" output="™"
+         longPressKeyIds="servicemark copyright registered sound-copyright"
+         longPressDefaultKeyId="servicemark" />
+    <key id="servicemark" output="℠" />
+    <key id="sound-copyright" output="℗" />
+
+    <key id="em-dash" output="—"
+         longPressKeyIds="en-dash minus-sign"
+         longPressDefaultKeyId="en-dash" />
+    <key id="en-dash" output="–" />
+    <key id="ellipsis" output="…"
+         longPressKeyIds="middot"
+         longPressDefaultKeyId="middot" />
+    <key id="middot" output="·" />
+
+    <key id="arrow-left" output="←"
+         longPressKeyIds="arrow-up arrow-down arrow-left-right double-arrow-left double-arrow-both"
+         longPressDefaultKeyId="arrow-up" />
+    <key id="arrow-right" output="→"
+         longPressKeyIds="double-arrow-right arrow-left arrow-up arrow-down arrow-left-right arrow-ne arrow-se"
+         longPressDefaultKeyId="double-arrow-right" />
+    <key id="arrow-up" output="↑" />
+    <key id="arrow-down" output="↓" />
+    <key id="arrow-left-right" output="↔" />
+    <key id="arrow-ne" output="↗" />
+    <key id="arrow-se" output="↘" />
+    <key id="double-arrow-left" output="⇐" />
+    <key id="double-arrow-right" output="⇒"
+         longPressKeyIds="arrow-right arrow-left arrow-left-right double-arrow-left maps-to therefore because"
+         longPressDefaultKeyId="arrow-right" />
+    <key id="double-arrow-both" output="⇔"
+         longPressKeyIds="arrow-left-right double-arrow-right double-arrow-left identical"
+         longPressDefaultKeyId="arrow-left-right" />
+
+    <key id="degree-sym" output="°"
+         longPressKeyIds="celsius fahrenheit prime double-prime permille"
+         longPressDefaultKeyId="celsius" />
+    <key id="celsius" output="℃" />
+    <key id="fahrenheit" output="℉" />
+    <key id="prime" output="′" />
+    <key id="double-prime" output="″" />
+
+    <key id="equal-sym" output="="
+         longPressKeyIds="not-equal approx identical not-identical"
+         longPressDefaultKeyId="not-equal" />
+    <key id="open-angle-sym" output="&lt;"
+         longPressKeyIds="less-or-equal guillemet-open single-guillemet-open"
+         longPressDefaultKeyId="less-or-equal" />
+    <key id="close-angle-sym" output="&gt;"
+         longPressKeyIds="greater-or-equal guillemet-close single-guillemet-close"
+         longPressDefaultKeyId="greater-or-equal" />
+    <key id="guillemet-open" output="«" />
+    <key id="guillemet-close" output="»" />
+    <key id="single-guillemet-open" output="‹" />
+    <key id="single-guillemet-close" output="›" />
+
+    <key id="currency-more" output="€"
+         longPressKeyIds="rupee bitcoin ruble won"
+         longPressDefaultKeyId="rupee" />
+    <key id="rupee" output="₹" />
+    <key id="bitcoin" output="₿" />
+    <key id="ruble" output="₽" />
+    <key id="won" output="₩" />
+
+    <!-- Math layer: Greek letters -->
+    <key id="pi" output="π"
+         longPressKeyIds="Pi tau phi Phi psi Psi"
+         longPressDefaultKeyId="Pi" />
+    <key id="Pi" output="Π" />
+    <key id="Delta" output="Δ"
+         longPressKeyIds="delta partial nabla"
+         longPressDefaultKeyId="delta" />
+    <key id="delta" output="δ" />
+    <key id="lambda" output="λ"
+         longPressKeyIds="Lambda epsilon zeta eta xi"
+         longPressDefaultKeyId="Lambda" />
+    <key id="Lambda" output="Λ" />
+    <key id="theta" output="θ"
+         longPressKeyIds="Theta phi Phi psi Psi"
+         longPressDefaultKeyId="Theta" />
+    <key id="Theta" output="Θ" />
+    <key id="alpha" output="α"
+         longPressKeyIds="Alpha epsilon zeta eta"
+         longPressDefaultKeyId="Alpha" />
+    <key id="Alpha" output="Α" />
+    <key id="beta" output="β"
+         longPressKeyIds="Beta kappa rho nu"
+         longPressDefaultKeyId="Beta" />
+    <key id="Beta" output="Β" />
+    <key id="gamma" output="γ"
+         longPressKeyIds="Gamma chi xi"
+         longPressDefaultKeyId="Gamma" />
+    <key id="Gamma" output="Γ" />
+    <key id="mu" output="μ"
+         longPressKeyIds="Mu nu rho tau"
+         longPressDefaultKeyId="Mu" />
+    <key id="Mu" output="Μ" />
+    <key id="sigma" output="σ"
+         longPressKeyIds="Sigma tau phi omega"
+         longPressDefaultKeyId="Sigma" />
+    <key id="Sigma" output="Σ" />
+    <key id="Omega" output="Ω"
+         longPressKeyIds="omega Phi Psi Xi"
+         longPressDefaultKeyId="omega" />
+    <key id="omega" output="ω" />
+    <key id="epsilon" output="ε" />
+    <key id="zeta" output="ζ" />
+    <key id="eta" output="η" />
+    <key id="kappa" output="κ" />
+    <key id="nu" output="ν" />
+    <key id="xi" output="ξ" />
+    <key id="Xi" output="Ξ" />
+    <key id="rho" output="ρ" />
+    <key id="tau" output="τ" />
+    <key id="phi" output="φ" />
+    <key id="Phi" output="Φ" />
+    <key id="psi" output="ψ" />
+    <key id="Psi" output="Ψ" />
+    <key id="chi" output="χ" />
+
+    <!-- Math layer: Arithmetic, roots, fractions & relations -->
+    <key id="sqrt" output="√"
+         longPressKeyIds="cbrt sup-2 sup-3 sup-n"
+         longPressDefaultKeyId="cbrt" />
+    <key id="cbrt" output="∛" />
+    <key id="divide" output="÷"
+         longPressKeyIds="frac-1-2 frac-1-3 frac-1-4 frac-2-3 frac-3-4"
+         longPressDefaultKeyId="frac-1-2" />
+    <key id="frac-1-2" output="½" />
+    <key id="frac-1-3" output="⅓" />
+    <key id="frac-1-4" output="¼" />
+    <key id="frac-2-3" output="⅔" />
+    <key id="frac-3-4" output="¾" />
+    <key id="multiply" output="×"
+         longPressKeyIds="cdot otimes oplus compose"
+         longPressDefaultKeyId="cdot" />
+    <key id="cdot" output="⋅" />
+    <key id="otimes" output="⊗" />
+    <key id="oplus" output="⊕" />
+    <key id="compose" output="∘" />
+    <key id="plus-minus" output="±"
+         longPressKeyIds="minus-plus minus-sign proportional"
+         longPressDefaultKeyId="minus-plus" />
+    <key id="minus-plus" output="∓" />
+    <key id="minus-sign" output="−" />
+    <key id="not-equal" output="≠"
+         longPressKeyIds="identical not-identical congruent asymp proportional"
+         longPressDefaultKeyId="identical" />
+    <key id="approx" output="≈"
+         longPressKeyIds="asymp congruent proportional identical"
+         longPressDefaultKeyId="asymp" />
+    <key id="identical" output="≡" />
+    <key id="not-identical" output="≢" />
+    <key id="congruent" output="≅" />
+    <key id="asymp" output="≃" />
+    <key id="proportional" output="∝" />
+
+    <!-- Math layer: Calculus, infinity & number sets -->
+    <key id="infinity" output="∞"
+         longPressKeyIds="empty-set set-N set-Z set-Q set-R set-C"
+         longPressDefaultKeyId="empty-set" />
+    <key id="empty-set" output="∅" />
+    <key id="set-N" output="ℕ" />
+    <key id="set-Z" output="ℤ" />
+    <key id="set-Q" output="ℚ" />
+    <key id="set-R" output="ℝ" />
+    <key id="set-C" output="ℂ" />
+    <key id="sum" output="∑"
+         longPressKeyIds="product"
+         longPressDefaultKeyId="product" />
+    <key id="product" output="∏" />
+    <key id="integral" output="∫"
+         longPressKeyIds="double-integral contour-integral"
+         longPressDefaultKeyId="double-integral" />
+    <key id="double-integral" output="∬" />
+    <key id="contour-integral" output="∮" />
+    <key id="partial" output="∂"
+         longPressKeyIds="nabla prime double-prime"
+         longPressDefaultKeyId="nabla" />
+    <key id="nabla" output="∇" />
+
+    <!-- Math layer: Superscripts, subscripts, sets & logic -->
+    <key id="sup-2" output="²"
+         longPressKeyIds="sup-0 sup-1 sup-4 sup-5 sup-6 sup-7 sup-8 sup-9"
+         longPressDefaultKeyId="sup-0" />
+    <key id="sup-3" output="³"
+         longPressKeyIds="sup-n sup-minus sup-plus sub-0 sub-1 sub-2 sub-3 sub-n"
+         longPressDefaultKeyId="sup-n" />
+    <key id="sup-0" output="⁰" />
+    <key id="sup-1" output="¹" />
+    <key id="sup-4" output="⁴" />
+    <key id="sup-5" output="⁵" />
+    <key id="sup-6" output="⁶" />
+    <key id="sup-7" output="⁷" />
+    <key id="sup-8" output="⁸" />
+    <key id="sup-9" output="⁹" />
+    <key id="sup-n" output="ⁿ" />
+    <key id="sup-minus" output="⁻" />
+    <key id="sup-plus" output="⁺" />
+    <key id="sub-0" output="₀" />
+    <key id="sub-1" output="₁" />
+    <key id="sub-2" output="₂" />
+    <key id="sub-3" output="₃" />
+    <key id="sub-n" output="ₙ" />
+
+    <key id="elem-of" output="∈"
+         longPressKeyIds="not-elem-of subset superset subset-eq superset-eq union intersection empty-set"
+         longPressDefaultKeyId="not-elem-of" />
+    <key id="not-elem-of" output="∉" />
+    <key id="subset" output="⊂" />
+    <key id="superset" output="⊃" />
+    <key id="subset-eq" output="⊆" />
+    <key id="superset-eq" output="⊇" />
+    <key id="union" output="∪" />
+    <key id="intersection" output="∩" />
+
+    <key id="for-all" output="∀"
+         longPressKeyIds="exists not-exists logic-not logic-and logic-or"
+         longPressDefaultKeyId="exists" />
+    <key id="exists" output="∃"
+         longPressKeyIds="not-exists for-all logic-not logic-and logic-or top bottom"
+         longPressDefaultKeyId="not-exists" />
+    <key id="not-exists" output="∄" />
+    <key id="logic-not" output="¬" />
+    <key id="logic-and" output="∧" />
+    <key id="logic-or" output="∨" />
+    <key id="top" output="⊤" />
+    <key id="bottom" output="⊥" />
+    <key id="maps-to" output="↦" />
+    <key id="therefore" output="∴" />
+    <key id="because" output="∵" />
+
+    <key id="less-or-equal" output="≤"
+         longPressKeyIds="much-less"
+         longPressDefaultKeyId="much-less" />
+    <key id="greater-or-equal" output="≥"
+         longPressKeyIds="much-greater"
+         longPressDefaultKeyId="much-greater" />
+    <key id="much-less" output="≪" />
+    <key id="much-greater" output="≫" />
+</keys>

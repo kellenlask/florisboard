@@ -17,9 +17,16 @@
 package dev.patrickgold.florisboard.ime.nlp.latin
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.appContext
+import dev.patrickgold.florisboard.glideTypingManager
 import dev.patrickgold.florisboard.ime.core.Subtype
 import dev.patrickgold.florisboard.ime.dictionary.DictionaryManager
+import dev.patrickgold.florisboard.ime.dictionary.UserDictionaryEntry
+import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.SpellingProvider
 import dev.patrickgold.florisboard.ime.nlp.SpellingResult
 import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
@@ -27,7 +34,12 @@ import dev.patrickgold.florisboard.ime.nlp.SuggestionProvider
 import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
 import dev.patrickgold.florisboard.lib.devtools.flogDebug
 import dev.patrickgold.florisboard.lib.devtools.flogError
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -36,6 +48,9 @@ import org.florisboard.lib.android.readText
 import org.florisboard.lib.kotlin.guardedByLock
 import org.florisboard.lib.kotlin.tryOrNull
 import org.k3lp.runtime.K3Content
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProvider {
     companion object {
@@ -52,10 +67,38 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     }
 
     private val appContext by context.appContext()
+    private val glideTypingManager by context.glideTypingManager()
+    private val prefs by FlorisPreferenceStore
+    private val ioScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val wordDataByLanguage = guardedByLock { mutableMapOf<String, LinkedHashMap<String, Int>>() }
     private val wordListByLanguage = guardedByLock { mutableMapOf<String, List<String>>() }
+    private val engineByLanguage = guardedByLock { mutableMapOf<String, WordSuggestionEngine>() }
+    private val localeByLanguage = guardedByLock { mutableMapOf<String, Locale>() }
+    private val personalModelByLanguage = ConcurrentHashMap<String, PersonalLanguageModel>()
+    private val saveJobsByLanguage = ConcurrentHashMap<String, Job>()
     private val wordDataSerializer = MapSerializer(String.serializer(), Int.serializer())
+
+    private fun langCodeFor(subtype: Subtype): String {
+        return subtype.primaryLocale.language.lowercase().let {
+            if (it == "es" || it == "fr") it else "en"
+        }
+    }
+
+    private fun getOrCreatePersonalModel(lang: String, locale: Locale): PersonalLanguageModel {
+        return personalModelByLanguage.computeIfAbsent(lang) {
+            val file = File(File(appContext.filesDir, "personal_lm"), "$lang.json")
+            PersonalLanguageModel(lang = lang, locale = locale, storageFile = file)
+        }
+    }
+
+    private fun schedulePersonalModelSave(lang: String, model: PersonalLanguageModel) {
+        saveJobsByLanguage[lang]?.cancel()
+        saveJobsByLanguage[lang] = ioScope.launch {
+            delay(1500)
+            model.saveToDiskIfDirty()
+        }
+    }
 
     override val providerId = ProviderId
 
@@ -72,15 +115,22 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         }
         return withContext(Dispatchers.IO) {
             val loadedMap = LinkedHashMap<String, Int>(60000)
+            val locale = subtype.primaryLocale.base
+            val suppressed = getSuppressedWordsSet()
             try {
                 val assetPath = dictAssetPathForLanguage(lang)
                 val rawData = appContext.assets.readText(assetPath)
                 val jsonData = Json.decodeFromString(wordDataSerializer, rawData)
-                loadedMap.putAll(jsonData)
+                for ((w, freq) in jsonData) {
+                    if (!suppressed.contains(w.lowercase(locale))) {
+                        loadedMap[w] = freq
+                    }
+                }
             } catch (e: Exception) {
                 flogError { "Failed to load dictionary for language '$lang': $e" }
             }
 
+            val personalModel = getOrCreatePersonalModel(lang, locale)
             // Merge user dictionary entries (both language-specific and all-languages)
             tryOrNull {
                 val dictManager = DictionaryManager.default()
@@ -88,24 +138,33 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 val localesToQuery = listOf(subtype.primaryLocale, null)
                 for (loc in localesToQuery) {
                     dictManager.florisUserDictionaryDao()?.queryAll(loc)?.forEach { entry ->
-                        if (entry.word.isNotBlank()) {
+                        if (entry.word.isNotBlank() && !suppressed.contains(entry.word.lowercase(locale))) {
                             loadedMap[entry.word] = maxOf(loadedMap[entry.word] ?: 0, entry.freq.coerceIn(1, 255))
+                            personalModel.rememberDisplayCase(entry.word)
                         }
                     }
                     dictManager.systemUserDictionaryDao()?.queryAll(loc)?.forEach { entry ->
-                        if (entry.word.isNotBlank()) {
+                        if (entry.word.isNotBlank() && !suppressed.contains(entry.word.lowercase(locale))) {
                             loadedMap[entry.word] = maxOf(loadedMap[entry.word] ?: 0, entry.freq.coerceIn(1, 255))
+                            personalModel.rememberDisplayCase(entry.word)
                         }
                     }
                 }
             }
 
             val wordList = loadedMap.keys.toList()
+            val engine = WordSuggestionEngine(loadedMap, locale)
             wordDataByLanguage.withLock { byLang ->
                 byLang[lang] = loadedMap
             }
             wordListByLanguage.withLock { lists ->
                 lists[lang] = wordList
+            }
+            engineByLanguage.withLock { engines ->
+                engines[lang] = engine
+            }
+            localeByLanguage.withLock { locales ->
+                locales[lang] = locale
             }
             loadedMap
         }
@@ -146,61 +205,206 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         allowPossiblyOffensive: Boolean,
         isPrivateSession: Boolean,
     ): List<SuggestionCandidate> {
-        val composingWord = content.compositionText?.trim() ?: return emptyList()
-        if (composingWord.isEmpty()) return emptyList()
-
-        val dict = ensureLanguageLoaded(subtype)
+        val lang = langCodeFor(subtype)
         val locale = subtype.primaryLocale.base
-        val lowerPrefix = composingWord.lowercase(locale)
+        ensureLanguageLoaded(subtype)
+        val engine = engineByLanguage.withLock { it[lang] } ?: return emptyList()
+        val personalModel = getOrCreatePersonalModel(lang, locale)
+        val textBefore = content.surroundingText.textBefore
+
+        val composingWord = extractActiveWord(content)
+        if (composingWord.isNullOrEmpty()) {
+            // Next-word predictions when cursor is right after a space following a word
+            if (content.selection.isNotCollapsed()) return emptyList()
+            if (textBefore.isEmpty() || !textBefore.last().isWhitespace() || textBefore.last() == '\n') {
+                return emptyList()
+            }
+            val prevWord = PersonalLanguageModel.extractPreviousWordBeforeActive(textBefore) ?: return emptyList()
+            val suppressed = getSuppressedWordsSet()
+            val nextWords = personalModel.predictNextWords(
+                prevWord = prevWord,
+                maxCount = maxCandidateCount.coerceAtMost(5),
+                canonicalFormatter = { wordKey ->
+                    if (suppressed.contains(wordKey)) {
+                        null
+                    } else {
+                        engine.canonicalWord(wordKey)
+                    }
+                },
+            )
+            return nextWords.map { word ->
+                WordSuggestionCandidate(
+                    text = word,
+                    confidence = 0.8,
+                    isEligibleForAutoCommit = false,
+                    sourceProvider = this@LatinLanguageProvider,
+                )
+            }
+        }
+
+        val prevWord = PersonalLanguageModel.extractPreviousWordBeforeActive(textBefore)
         val isTitleCase = composingWord.first().isUpperCase() &&
             (composingWord.length == 1 || composingWord.drop(1).all { it.isLowerCase() })
         val isAllCaps = composingWord.length > 1 && composingWord.all { it.isUpperCase() }
 
-        val userCandidates = tryOrNull {
-            DictionaryManager.default().queryUserDictionary(composingWord, subtype.primaryLocale)
+        val shortcutCandidates = tryOrNull {
+            val dictManager = DictionaryManager.default()
+            dictManager.loadUserDictionariesIfNecessary()
+            buildList {
+                dictManager.florisUserDictionaryDao()?.queryShortcut(composingWord, subtype.primaryLocale)?.forEach {
+                    add(WordSuggestionCandidate(it.word, confidence = it.freq / 255.0, sourceProvider = this@LatinLanguageProvider))
+                }
+                dictManager.systemUserDictionaryDao()?.queryShortcut(composingWord, subtype.primaryLocale)?.forEach {
+                    add(WordSuggestionCandidate(it.word, confidence = it.freq / 255.0, sourceProvider = this@LatinLanguageProvider))
+                }
+            }
         } ?: emptyList()
 
-        val matched = ArrayList<Pair<String, Int>>(maxCandidateCount * 2)
-        for ((w, freq) in dict) {
-            if (w.lowercase(locale).startsWith(lowerPrefix)) {
-                matched.add(w to freq)
-                // Because dict is ordered by descending frequency, once we have enough high-frequency prefix matches we can stop early
-                if (matched.size >= maxCandidateCount * 2) break
-            }
-        }
-        matched.sortByDescending { it.second }
+        val engineSuggestions = engine.suggest(
+            rawInput = composingWord,
+            maxCount = maxCandidateCount,
+            layoutId = subtype.layoutId,
+            personalBoostProvider = { cand -> personalModel.getContextBoost(prevWord, cand) },
+        )
 
-        return buildList {
-            val seen = HashSet<String>()
-            for (uc in userCandidates) {
-                if (size >= maxCandidateCount) break
-                val textStr = uc.text.toString()
-                if (seen.add(textStr.lowercase(locale))) {
-                    add(uc)
-                }
-            }
-            for ((w, freq) in matched) {
-                if (size >= maxCandidateCount) break
-                if (!seen.add(w.lowercase(locale))) continue
-                val formatted = when {
-                    isAllCaps -> w.uppercase(locale)
-                    isTitleCase -> w.replaceFirstChar { if (it.isLowerCase()) it.titlecase(locale) else it.toString() }
-                    else -> w
-                }
-                add(
-                    WordSuggestionCandidate(
-                        text = formatted,
-                        confidence = freq / 255.0,
-                        isEligibleForAutoCommit = false,
-                        sourceProvider = this@LatinLanguageProvider,
-                    )
-                )
+        val isKnownInUserDict = tryOrNull {
+            DictionaryManager.default().spell(composingWord, subtype.primaryLocale)
+        } ?: false
+        val offerAddWord = !isPrivateSession &&
+            composingWord.length >= 2 &&
+            composingWord.any { it.isLetter() } &&
+            !engine.containsExact(composingWord) &&
+            !isKnownInUserDict
+
+        val candidates = ArrayList<SuggestionCandidate>(maxCandidateCount)
+        val seen = HashSet<String>()
+        for (sc in shortcutCandidates) {
+            if (candidates.size >= maxCandidateCount) break
+            val textStr = sc.text.toString()
+            if (seen.add(textStr.lowercase(locale))) {
+                candidates.add(sc)
             }
         }
+        for (s in engineSuggestions) {
+            if (candidates.size >= maxCandidateCount) break
+            if (!seen.add(s.word.lowercase(locale))) continue
+            val formatted = when {
+                isAllCaps -> s.word.uppercase(locale)
+                isTitleCase -> s.word.replaceFirstChar { if (it.isLowerCase()) it.titlecase(locale) else it.toString() }
+                else -> s.word
+            }
+            candidates.add(
+                WordSuggestionCandidate(
+                    text = formatted,
+                    confidence = s.freq / 255.0,
+                    isEligibleForAutoCommit = false,
+                    sourceProvider = this@LatinLanguageProvider,
+                )
+            )
+        }
+
+        if (offerAddWord) {
+            val addCandidate = AddWordSuggestionCandidate(
+                word = composingWord,
+                sourceProvider = this@LatinLanguageProvider,
+            )
+            if (candidates.size >= maxCandidateCount) {
+                candidates.removeAt(candidates.lastIndex)
+            }
+            candidates.add(0, addCandidate)
+        }
+
+        return candidates
+    }
+
+    private fun extractActiveWord(content: K3Content): String? {
+        val fromComposition = content.compositionText?.trim()
+        if (!fromComposition.isNullOrEmpty()) return fromComposition
+        if (content.selection.isNotCollapsed()) return null
+        val textBefore = content.surroundingText.textBefore
+        if (textBefore.isEmpty()) return null
+        var start = textBefore.length
+        while (start > 0) {
+            val ch = textBefore[start - 1]
+            if (ch.isLetter() || ch == '\'' || ch == '’') {
+                start--
+            } else {
+                break
+            }
+        }
+        return if (start < textBefore.length) textBefore.substring(start) else null
     }
 
     override suspend fun notifySuggestionAccepted(subtype: Subtype, candidate: SuggestionCandidate) {
         flogDebug { candidate.toString() }
+        if (candidate is AddWordSuggestionCandidate) {
+            addWordToUserDictionary(candidate.word)
+        }
+    }
+
+    private fun getSuppressedWordsSet(): MutableSet<String> {
+        val raw = prefs.dictionary.suppressedWords.get()
+        if (raw.isBlank()) return HashSet()
+        return raw.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toHashSet()
+    }
+
+    private suspend fun saveSuppressedWordsSet(words: Set<String>) {
+        prefs.dictionary.suppressedWords.set(words.sorted().joinToString("\n"))
+    }
+
+    private suspend fun addWordToUserDictionary(rawWord: String) = withContext(Dispatchers.IO) {
+        val word = rawWord.trim()
+        if (word.isEmpty()) return@withContext
+        val freq = 220
+
+        // If this word was previously suppressed, un-suppress it
+        val lower = word.lowercase(Locale.ROOT)
+        val suppressed = getSuppressedWordsSet()
+        if (suppressed.remove(lower)) {
+            saveSuppressedWordsSet(suppressed)
+        }
+
+        try {
+            val dictManager = DictionaryManager.default()
+            dictManager.loadUserDictionariesIfNecessary()
+            val dao = dictManager.florisUserDictionaryDao()
+            if (dao != null && dao.queryExact(word, null).isEmpty()) {
+                dao.insert(
+                    UserDictionaryEntry(
+                        id = 0,
+                        word = word,
+                        freq = freq,
+                        locale = null,
+                        shortcut = null,
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            flogError { "Failed to insert '$word' into user dictionary: $e" }
+        }
+
+        val updatedLangs = wordDataByLanguage.withLock { byLang ->
+            byLang.map { (lang, map) ->
+                map[word] = maxOf(map[word] ?: 0, freq)
+                lang to LinkedHashMap(map)
+            }
+        }
+        val locales = localeByLanguage.withLock { HashMap(it) }
+        for ((lang, mapCopy) in updatedLangs) {
+            val locale = locales[lang] ?: Locale.forLanguageTag(lang)
+            val newList = mapCopy.keys.toList()
+            val newEngine = WordSuggestionEngine(mapCopy, locale)
+            wordListByLanguage.withLock { it[lang] = newList }
+            engineByLanguage.withLock { it[lang] = newEngine }
+            val model = getOrCreatePersonalModel(lang, locale)
+            model.rememberDisplayCase(word)
+            model.recordWord(word, weight = 1.5f)
+            schedulePersonalModelSave(lang, model)
+        }
+        tryOrNull { glideTypingManager.refreshDictionary() }
     }
 
     override suspend fun notifySuggestionReverted(subtype: Subtype, candidate: SuggestionCandidate) {
@@ -209,7 +413,81 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
 
     override suspend fun removeSuggestion(subtype: Subtype, candidate: SuggestionCandidate): Boolean {
         flogDebug { candidate.toString() }
-        return false
+        val word = candidate.text.toString().trim()
+        if (word.isEmpty()) return false
+        return withContext(Dispatchers.IO) {
+            val locale = subtype.primaryLocale.base
+            val lower = word.lowercase(locale)
+            var removedFromUserDict = false
+
+            // 1. Delete from KBoard user dictionary if present (case-insensitive)
+            try {
+                val dictManager = DictionaryManager.default()
+                dictManager.loadUserDictionariesIfNecessary()
+                val dao = dictManager.florisUserDictionaryDao()
+                if (dao != null) {
+                    val allEntries = dao.queryAll()
+                    for (entry in allEntries) {
+                        if (entry.word.lowercase(locale) == lower) {
+                            dao.delete(entry)
+                            removedFromUserDict = true
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                flogError { "Failed to remove '$word' from user dictionary: $e" }
+            }
+
+            // 2. Also add to persistent suppressed-words list so bundled words stay removed too
+            val suppressed = getSuppressedWordsSet()
+            val addedToSuppressed = suppressed.add(lower)
+            if (addedToSuppressed) {
+                saveSuppressedWordsSet(suppressed)
+            }
+
+            // 2b. Remove from personal language models and persist immediately
+            for (model in personalModelByLanguage.values) {
+                model.removeWord(word)
+                model.saveToDiskIfDirty()
+            }
+
+            // 3. Remove from all loaded in-memory language dictionaries & rebuild engines immediately
+            var removedFromMemory = false
+            val locales = localeByLanguage.withLock { HashMap(it) }
+            val updatedLangs = wordDataByLanguage.withLock { byLang ->
+                byLang.map { (lang, map) ->
+                    val langLocale = locales[lang] ?: Locale.forLanguageTag(lang)
+                    val keysToRemove = map.keys.filter { it.lowercase(langLocale) == lower }
+                    for (k in keysToRemove) {
+                        map.remove(k)
+                        removedFromMemory = true
+                    }
+                    lang to LinkedHashMap(map)
+                }
+            }
+            if (removedFromMemory) {
+                for ((lang, mapCopy) in updatedLangs) {
+                    val langLocale = locales[lang] ?: Locale.forLanguageTag(lang)
+                    val newList = mapCopy.keys.toList()
+                    val newEngine = WordSuggestionEngine(mapCopy, langLocale)
+                    wordListByLanguage.withLock { it[lang] = newList }
+                    engineByLanguage.withLock { it[lang] = newEngine }
+                }
+                tryOrNull { glideTypingManager.refreshDictionary() }
+            }
+
+            val didRemove = removedFromUserDict || removedFromMemory || addedToSuppressed
+            if (didRemove) {
+                Handler(Looper.getMainLooper()).post {
+                    Toast.makeText(
+                        appContext,
+                        "Removed \"$word\" from dictionary",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            didRemove
+        }
     }
 
     override suspend fun getListOfWords(subtype: Subtype): List<String> {
@@ -230,8 +508,63 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         return dict.getOrDefault(word, 0) / 255.0
     }
 
+    fun getContextBoostSync(subtype: Subtype, previousWord: String?, word: String): Float {
+        val lang = langCodeFor(subtype)
+        val model = personalModelByLanguage[lang] ?: return 0f
+        return model.getContextBoost(previousWord, word)
+    }
+
+    override suspend fun getContextBoostForWord(subtype: Subtype, previousWord: String?, word: String): Float {
+        val lang = langCodeFor(subtype)
+        val model = personalModelByLanguage[lang] ?: getOrCreatePersonalModel(lang, subtype.primaryLocale.base)
+        return model.getContextBoost(previousWord, word)
+    }
+
+    override suspend fun recordWordCommitted(
+        subtype: Subtype,
+        word: String,
+        previousWord: String?,
+        weight: Float,
+        isPrivateSession: Boolean,
+    ) {
+        if (isPrivateSession) return
+        val lang = langCodeFor(subtype)
+        val locale = subtype.primaryLocale.base
+        val lower = PersonalLanguageModel.normalizeApostrophe(word.trim()).lowercase(locale)
+        if (getSuppressedWordsSet().contains(lower)) return
+        val model = getOrCreatePersonalModel(lang, locale)
+        if (model.recordWord(word, previousWord, weight)) {
+            schedulePersonalModelSave(lang, model)
+            tryOrNull { glideTypingManager.onLanguageModelUpdated() }
+        }
+    }
+
+    override suspend fun undoWordCommitted(
+        subtype: Subtype,
+        word: String,
+        previousWord: String?,
+        weight: Float,
+    ) {
+        val lang = langCodeFor(subtype)
+        val locale = subtype.primaryLocale.base
+        val model = getOrCreatePersonalModel(lang, locale)
+        model.undoWord(word, previousWord, weight)
+        schedulePersonalModelSave(lang, model)
+        tryOrNull { glideTypingManager.onLanguageModelUpdated() }
+    }
+
     override suspend fun destroy() {
+        for ((_, job) in saveJobsByLanguage) {
+            job.cancel()
+        }
+        saveJobsByLanguage.clear()
+        for (model in personalModelByLanguage.values) {
+            model.saveToDiskIfDirty()
+        }
+        personalModelByLanguage.clear()
         wordDataByLanguage.withLock { it.clear() }
         wordListByLanguage.withLock { it.clear() }
+        engineByLanguage.withLock { it.clear() }
+        localeByLanguage.withLock { it.clear() }
     }
 }

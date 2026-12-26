@@ -16,16 +16,23 @@
 
 package dev.patrickgold.florisboard.ime.smartbar
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,9 +47,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
+import dev.patrickgold.florisboard.ime.keyboard3.interaction.InteractionKind
 import dev.patrickgold.florisboard.ime.keyboard3.interaction.LocalInteractionController
+import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.ClipboardSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.theme.FlorisImeUi
 import dev.patrickgold.florisboard.nlpManager
 import dev.patrickgold.florisboard.subtypeManager
@@ -57,6 +67,7 @@ import org.florisboard.lib.snygg.ui.SnyggRow
 import org.florisboard.lib.snygg.ui.SnyggSpacer
 import org.florisboard.lib.snygg.ui.SnyggText
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 
 val CandidatesRowScrollbarHeight = 2.dp
 
@@ -72,6 +83,91 @@ fun CandidatesRow(modifier: Modifier = Modifier) {
     val displayMode by prefs.suggestion.displayMode.collectAsState()
     val candidates by nlpManager.activeCandidatesFlow.collectAsState()
     val timingOptions by interactionController.activeTimingOptions.collectAsState()
+    var pendingRemoval by remember { mutableStateOf<SuggestionCandidate?>(null) }
+
+    LaunchedEffect(candidates) {
+        pendingRemoval = null
+    }
+
+    val confirmTarget = pendingRemoval
+    if (confirmTarget != null) {
+        SnyggRow(
+            elementName = FlorisImeUi.SmartbarCandidatesRow.elementName,
+            modifier = modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            SnyggBox(
+                elementName = FlorisImeUi.SmartbarCandidateWord.elementName,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                SnyggText(
+                    elementName = "${FlorisImeUi.SmartbarCandidateWord.elementName}-text",
+                    text = "Remove \"${confirmTarget.text}\"?",
+                )
+            }
+            SnyggSpacer(
+                elementName = FlorisImeUi.SmartbarCandidateSpacer.elementName,
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight(0.6f)
+                    .align(Alignment.CenterVertically),
+            )
+            SnyggRow(
+                elementName = FlorisImeUi.SmartbarCandidateWord.elementName,
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable {
+                        val removed = nlpManager.removeSuggestion(subtypeManager.activeSubtype, confirmTarget)
+                        if (removed) {
+                            interactionController.performFeedback(InteractionKind.KeyPress)
+                        }
+                        pendingRemoval = null
+                    }
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SnyggIcon(
+                    imageVector = Icons.Default.Delete,
+                    modifier = Modifier
+                        .size(16.dp)
+                        .padding(end = 2.dp),
+                )
+                SnyggText(
+                    elementName = "${FlorisImeUi.SmartbarCandidateWord.elementName}-text",
+                    text = "Remove",
+                )
+            }
+            SnyggSpacer(
+                elementName = FlorisImeUi.SmartbarCandidateSpacer.elementName,
+                modifier = Modifier
+                    .width(1.dp)
+                    .fillMaxHeight(0.6f)
+                    .align(Alignment.CenterVertically),
+            )
+            SnyggRow(
+                elementName = FlorisImeUi.SmartbarCandidateWord.elementName,
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .clickable {
+                        interactionController.performFeedback(InteractionKind.KeyPress)
+                        pendingRemoval = null
+                    }
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SnyggIcon(
+                    imageVector = Icons.Default.Close,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        return
+    }
 
     SnyggRow(
         elementName = FlorisImeUi.SmartbarCandidatesRow.elementName,
@@ -120,21 +216,32 @@ fun CandidatesRow(modifier: Modifier = Modifier) {
                     candidate = candidate,
                     displayMode = displayMode,
                     onClick = {
-                        imeController.updateStateBlocking {
-                            // Can't use candidate directly
-                            emitCandidate(candidates[n])
+                        candidates.getOrNull(n)?.let { candidateItem ->
+                            imeController.updateStateBlocking {
+                                emitCandidate(candidateItem)
+                            }
                         }
                     },
                     onLongPress = {
                         // Can't use candidate directly
-                        val candidateItem = candidates[n]
-                        if (candidateItem.isEligibleForUserRemoval) {
-                            nlpManager.removeSuggestion(subtypeManager.activeSubtype, candidateItem)
+                        val candidateItem = candidates.getOrNull(n)
+                        if (candidateItem != null && candidateItem.isEligibleForUserRemoval) {
+                            if (candidateItem is WordSuggestionCandidate) {
+                                interactionController.performFeedback(InteractionKind.KeyPress)
+                                pendingRemoval = candidateItem
+                                true
+                            } else {
+                                val removed = nlpManager.removeSuggestion(subtypeManager.activeSubtype, candidateItem)
+                                if (removed) {
+                                    interactionController.performFeedback(InteractionKind.KeyPress)
+                                }
+                                removed
+                            }
                         } else {
                             false
                         }
                     },
-                    longPressTimeout = timingOptions.longPressTimeout,
+                    longPressTimeout = timingOptions.longPressTimeout.coerceAtLeast(300.milliseconds),
                 )
             }
         }
@@ -196,8 +303,20 @@ private fun CandidateItem(
                 elementName = "$elementName-icon",
                 attributes = attributes,
                 selector = selector,
+                modifier = if (candidate is AddWordSuggestionCandidate) {
+                    Modifier.padding(end = 2.dp)
+                } else {
+                    Modifier
+                },
             ) {
-                SnyggIcon(imageVector = candidate.icon!!)
+                SnyggIcon(
+                    imageVector = candidate.icon!!,
+                    modifier = if (candidate is AddWordSuggestionCandidate) {
+                        Modifier.size(16.dp)
+                    } else {
+                        Modifier
+                    },
+                )
             }
         }
         SnyggColumn(

@@ -60,9 +60,10 @@ class NlpManager(context: Context) {
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
     private val clipboardSuggestionProvider = ClipboardSuggestionProvider(context)
     private val emojiSuggestionProvider = EmojiSuggestionProvider(context)
+    private val latinLanguageProvider = LatinLanguageProvider(context)
     private val providers = guardedByLock {
         mapOf(
-            LatinLanguageProvider.ProviderId to ProviderInstanceWrapper(LatinLanguageProvider(context)),
+            LatinLanguageProvider.ProviderId to ProviderInstanceWrapper(latinLanguageProvider),
         )
     }
     // lock unnecessary because values constant
@@ -197,6 +198,7 @@ class NlpManager(context: Context) {
     fun suggest(subtype: Subtype, content: K3Content) {
         val reqTime = SystemClock.uptimeMillis()
         scope.launch {
+            val isPrivate = imeController.snapshotState().flags.isIncognitoMode
             val emojiSuggestions = when {
                 prefs.emoji.suggestionEnabled.get() -> {
                     emojiSuggestionProvider.suggest(
@@ -204,7 +206,7 @@ class NlpManager(context: Context) {
                         content = content,
                         maxCandidateCount = prefs.emoji.suggestionCandidateMaxCount.get(),
                         allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-                        isPrivateSession = false // TODO keyboardManager.activeState.isIncognitoMode,
+                        isPrivateSession = isPrivate,
                     )
                 }
                 else -> emptyList()
@@ -219,7 +221,7 @@ class NlpManager(context: Context) {
                         content = content,
                         maxCandidateCount = 8,
                         allowPossiblyOffensive = !prefs.suggestion.blockPossiblyOffensive.get(),
-                        isPrivateSession = false // TODO keyboardManager.activeState.isIncognitoMode,
+                        isPrivateSession = isPrivate,
                     )
                 }
             }
@@ -253,9 +255,20 @@ class NlpManager(context: Context) {
     }
 
     fun removeSuggestion(subtype: Subtype, candidate: SuggestionCandidate): Boolean {
-        return runBlocking { candidate.sourceProvider?.removeSuggestion(subtype, candidate) == true }.also { result ->
+        return runBlocking {
+            val provider = candidate.sourceProvider
+                ?: if (candidate is WordSuggestionCandidate) getSuggestionProvider(subtype) else null
+            provider?.removeSuggestion(subtype, candidate) == true
+        }.also { result ->
             if (result) {
                 scope.launch {
+                    // Immediately strip the removed candidate from current suggestions
+                    internalSuggestionsGuard.withLock {
+                        val filtered = internalSuggestions.second.filterNot {
+                            it.text.toString().equals(candidate.text.toString(), ignoreCase = true)
+                        }
+                        internalSuggestions = SystemClock.uptimeMillis() to filtered
+                    }
                     // Need to re-trigger the suggestions algorithm
                     if (candidate is ClipboardSuggestionCandidate) {
                         assembleCandidates()
@@ -273,6 +286,50 @@ class NlpManager(context: Context) {
 
     fun getFrequencyForWord(subtype: Subtype, word: String): Double {
         return runBlocking { getSuggestionProvider(subtype).getFrequencyForWord(subtype, word) }
+    }
+
+    fun getContextBoostForWord(subtype: Subtype, previousWord: String?, word: String): Float {
+        if (subtype.nlpProviders.suggestion == LatinLanguageProvider.ProviderId) {
+            return latinLanguageProvider.getContextBoostSync(subtype, previousWord, word)
+        }
+        return runBlocking {
+            getSuggestionProvider(subtype).getContextBoostForWord(subtype, previousWord, word)
+        }
+    }
+
+    fun recordWordCommitted(
+        subtype: Subtype,
+        word: String,
+        previousWord: String?,
+        weight: Float = 1.0f,
+        isPrivateSession: Boolean = false,
+    ) {
+        if (isPrivateSession) return
+        scope.launch {
+            getSuggestionProvider(subtype).recordWordCommitted(
+                subtype = subtype,
+                word = word,
+                previousWord = previousWord,
+                weight = weight,
+                isPrivateSession = false,
+            )
+        }
+    }
+
+    fun undoWordCommitted(
+        subtype: Subtype,
+        word: String,
+        previousWord: String?,
+        weight: Float = 1.0f,
+    ) {
+        scope.launch {
+            getSuggestionProvider(subtype).undoWordCommitted(
+                subtype = subtype,
+                word = word,
+                previousWord = previousWord,
+                weight = weight,
+            )
+        }
     }
 
     private fun assembleCandidates() {

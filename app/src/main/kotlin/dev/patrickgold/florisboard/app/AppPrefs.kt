@@ -213,6 +213,10 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
             key = "suggestion__enable_floris_user_dictionary",
             default = true,
         )
+        val suppressedWords = string(
+            key = "suggestion__suppressed_words",
+            default = "",
+        )
     }
 
     val emoji = Emoji()
@@ -478,7 +482,7 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
 
         val longPressTimeoutUseSystem = boolean(
             key = "keyboard__long_press_timeout_use_system",
-            default = true,
+            default = false,
         )
         val longPressTimeout = int(
             key = "keyboard__long_press_timeout",

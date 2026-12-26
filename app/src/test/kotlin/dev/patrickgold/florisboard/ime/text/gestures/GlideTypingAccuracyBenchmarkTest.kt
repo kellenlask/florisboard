@@ -340,4 +340,99 @@ class GlideTypingAccuracyBenchmarkTest : FunSpec({
         esTop1Pct shouldBeGreaterThanOrEqual 80.0
         frTop1Pct shouldBeGreaterThanOrEqual 80.0
     }
+
+    test("Bundled bigram and trigram context improves sentence-level glide accuracy without hijacking distinct words") {
+        val serializer = MapSerializer(String.serializer(), Int.serializer())
+        val dict = Json.decodeFromString(serializer, File("src/main/assets/ime/dict/data.json").readText())
+        val wordList = dict.keys.toList()
+        val bundled = File("src/main/assets/ime/dict/en_ngrams.txt").bufferedReader().use {
+            dev.patrickgold.florisboard.ime.nlp.latin.BundledNgramModel.parse(it)
+        }
+        val lm = dev.patrickgold.florisboard.ime.nlp.latin.PersonalLanguageModel(
+            lang = "en",
+            locale = java.util.Locale.ENGLISH,
+        ).apply {
+            bundledModel = bundled
+        }
+
+        val noLmClassifier = StatisticalGlideTypingClassifier(
+            wordProvider = { wordList },
+            frequencyProvider = { _, w -> (dict[w] ?: 0) / 255.0 },
+        ).apply { setLayout(qwertyLayout, Subtype.PRESET_ENGLISH) }
+
+        val lmClassifier = StatisticalGlideTypingClassifier(
+            wordProvider = { wordList },
+            frequencyProvider = { _, w -> (dict[w] ?: 0) / 255.0 },
+            trigramContextBoostProvider = { _, pp, p, w -> lm.getContextBoost(p, w, pp) },
+        ).apply { setLayout(qwertyLayout, Subtype.PRESET_ENGLISH) }
+
+        val sentences = listOf(
+            "I will be there in a few minutes",
+            "I am on my way home right now",
+            "let me know if you need more than one",
+            "I think we are going to make sure it works",
+            "he had a great time with our friends last night",
+            "thank you so much for your help this morning",
+            "happy birthday and see you tomorrow at the coffee shop",
+            "I don't know where my credit card is right now",
+            "looking forward to talking to you next week",
+            "this is better than what we had before",
+            // Deliberately unexpected/unusual endings to ensure n-grams don't hallucinate
+            "I love dogs and pizza on my desk",
+            "thank you purple wizard for the shiny kayak",
+        )
+
+        val rng = Random(77)
+        var total = 0
+        var baseTop1 = 0
+        var lmTop1 = 0
+        var baseTop3 = 0
+        var lmTop3 = 0
+        val fixedByLm = mutableListOf<String>()
+        val brokenByLm = mutableListOf<String>()
+
+        for (sentence in sentences) {
+            val tokens = sentence.split(" ")
+            for (jitter in listOf(0.75f, 1.15f)) {
+                for (i in tokens.indices) {
+                    val word = tokens[i]
+                    if (word.length < 2) continue
+                    val prev = tokens.getOrNull(i - 1)
+                    val prevPrev = tokens.getOrNull(i - 2)
+                    val pts = generateRealisticSwipe(qwertyLayout, word, rng, jitterScale = jitter)
+                    if (pts.size < 2) continue
+
+                    noLmClassifier.clear()
+                    lmClassifier.clear()
+                    for (p in pts.indices) {
+                        val isLast = p == pts.lastIndex
+                        noLmClassifier.addGesturePoint(pts[p], force = isLast)
+                        lmClassifier.addGesturePoint(pts[p], force = isLast)
+                    }
+                    val baseCands = noLmClassifier.getSuggestions(8, true)
+                    val lmCands = lmClassifier.getSuggestions(8, true, previousWord = prev, prevPrevWord = prevPrev)
+
+                    total++
+                    val baseIdx = baseCands.indexOfFirst { it.equals(word, ignoreCase = true) }
+                    val lmIdx = lmCands.indexOfFirst { it.equals(word, ignoreCase = true) }
+                    if (baseIdx == 0) baseTop1++
+                    if (lmIdx == 0) lmTop1++
+                    if (baseIdx in 0..2) baseTop3++
+                    if (lmIdx in 0..2) lmTop3++
+                    if (baseIdx != 0 && lmIdx == 0) fixedByLm.add("${prevPrev.orEmpty()} ${prev.orEmpty()} [$word](was ${baseCands.firstOrNull()})")
+                    if (baseIdx == 0 && lmIdx != 0) brokenByLm.add("${prevPrev.orEmpty()} ${prev.orEmpty()} [$word](now ${lmCands.firstOrNull()})")
+                }
+            }
+        }
+
+        val basePct = 100.0 * baseTop1 / total
+        val lmPct = 100.0 * lmTop1 / total
+        val baseTop3Pct = 100.0 * baseTop3 / total
+        val lmTop3Pct = 100.0 * lmTop3 / total
+        println("SENTENCE BENCHMARK ($total swipes): NoLM=%.1f%%/%.1f%% -> WithNgram=%.1f%%/%.1f%%".format(basePct, baseTop3Pct, lmPct, lmTop3Pct))
+        println("  Fixed by n-grams (${fixedByLm.size}): ${fixedByLm.take(15)}")
+        println("  Broken by n-grams (${brokenByLm.size}): ${brokenByLm.take(15)}")
+
+        lmPct shouldBeGreaterThanOrEqual basePct
+    }
 })

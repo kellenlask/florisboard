@@ -200,4 +200,72 @@ class PersonalLanguageModelTest : FunSpec({
         val boosted = engine.suggest("kel", 3) { model.getContextBoost(null, it) }
         boosted.first().word shouldBe "kellen"
     }
+
+    test("Bundled English n-gram asset loads quickly and provides day-1 bigram and trigram predictions") {
+        val ngramFile = File("src/main/assets/ime/dict/en_ngrams.txt")
+        val startNs = System.nanoTime()
+        val bundled = ngramFile.bufferedReader().use { BundledNgramModel.parse(it) }
+        val loadMs = (System.nanoTime() - startNs) / 1_000_000.0
+        println("BUNDLED NGRAM LOAD: ${bundled.bigramContextCount} bigram ctx, ${bundled.trigramContextCount} trigram ctx in ${"%.1f".format(loadMs)} ms")
+
+        (bundled.bigramContextCount >= 5000) shouldBe true
+        (bundled.trigramContextCount >= 100) shouldBe true
+
+        val model = PersonalLanguageModel("en", Locale.ENGLISH).apply {
+            bundledModel = bundled
+        }
+
+        // Day-1 bundled bigram predictions
+        model.predictNextWords("credit", 3).first() shouldBe "card"
+        model.predictNextWords("more", 3).first() shouldBe "than"
+        model.predictNextWords("going", 3).first() shouldBe "to"
+        model.predictNextWords("happy", 3).first() shouldBe "birthday"
+
+        // Day-1 bundled trigram predictions outrank generic bigrams
+        model.predictNextWords("my", 3, prevPrevWord = "on").first() shouldBe "way"
+        model.predictNextWords("me", 3, prevPrevWord = "let").first() shouldBe "know"
+        model.predictNextWords("forward", 3, prevPrevWord = "looking").first() shouldBe "to"
+        model.predictNextWords("don't", 3, prevPrevWord = "i").first() shouldBe "know"
+    }
+
+    test("Personal trigrams learn, persist, undo, purge, and outrank bundled n-grams") {
+        val tempFile = Files.createTempFile("personal_lm_trigram_test", ".json").toFile()
+        tempFile.delete()
+        try {
+            val bundled = File("src/main/assets/ime/dict/en_ngrams.txt").bufferedReader().use {
+                BundledNgramModel.parse(it)
+            }
+            val model = PersonalLanguageModel("en", Locale.ENGLISH, tempFile).apply {
+                bundledModel = bundled
+            }
+
+            // 2-word context extraction respects sentence boundaries
+            PersonalLanguageModel.extractContextWordsForGlide("on my ") shouldBe ("on" to "my")
+            PersonalLanguageModel.extractContextWordsForGlide("Hello. my ") shouldBe (null to "my")
+            PersonalLanguageModel.extractContextWordsBeforeActive("let me kn") shouldBe ("let" to "me")
+            PersonalLanguageModel.extractCompletedWordAndContext("on my way") shouldBe Triple("on", "my", "way")
+
+            // Teach a custom personal trigram "on my bike" -> should outrank bundled "on my way"
+            model.recordWord("bike", rawPrevWord = "my", weight = 2.0f, rawPrevPrevWord = "on")
+            model.trigramCount("on", "my", "bike") shouldBe 2.0f
+            model.predictNextWords("my", 3, prevPrevWord = "on").first() shouldBe "bike"
+
+            // Persist v2 model and reload cleanly
+            model.saveToDiskIfDirty()
+            val reloaded = PersonalLanguageModel("en", Locale.ENGLISH, tempFile).apply {
+                bundledModel = bundled
+            }
+            reloaded.trigramCount("on", "my", "bike") shouldBe 2.0f
+            reloaded.predictNextWords("my", 3, prevPrevWord = "on").first() shouldBe "bike"
+
+            // Undo & removeWord clean up trigrams too
+            reloaded.undoWord("bike", rawPrevWord = "my", weight = 1.0f, rawPrevPrevWord = "on")
+            reloaded.trigramCount("on", "my", "bike") shouldBe 1.0f
+            reloaded.removeWord("bike")
+            reloaded.trigramCount("on", "my", "bike") shouldBe 0f
+            reloaded.predictNextWords("my", 3, prevPrevWord = "on").first() shouldBe "way"
+        } finally {
+            tempFile.delete()
+        }
+    }
 })

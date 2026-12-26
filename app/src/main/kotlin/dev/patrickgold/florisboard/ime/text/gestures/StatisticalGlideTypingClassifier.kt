@@ -39,6 +39,7 @@ class StatisticalGlideTypingClassifier(
     private val wordProvider: (Subtype) -> List<String>,
     private val frequencyProvider: (Subtype, String) -> Double,
     private val contextBoostProvider: (Subtype, String?, String) -> Float = { _, _, _ -> 0f },
+    private val trigramContextBoostProvider: ((Subtype, String?, String?, String) -> Float)? = null,
 ) : GlideTypingClassifier {
 
     constructor(context: Context) : this(
@@ -49,6 +50,9 @@ class StatisticalGlideTypingClassifier(
         wordProvider = { subtype -> nlpManager.getListOfWords(subtype) },
         frequencyProvider = { subtype, word -> nlpManager.getFrequencyForWord(subtype, word) },
         contextBoostProvider = { subtype, prevWord, word -> nlpManager.getContextBoostForWord(subtype, prevWord, word) },
+        trigramContextBoostProvider = { subtype, prevPrevWord, prevWord, word ->
+            nlpManager.getContextBoostForWord(subtype, prevWord, word, prevPrevWord)
+        },
     )
 
     private val gesture = Gesture()
@@ -289,6 +293,7 @@ class StatisticalGlideTypingClassifier(
         val gesture: Gesture,
         val maxSuggestionCount: Int,
         val previousWord: String?,
+        val prevPrevWord: String? = null,
     )
 
     private val lruSuggestionCache = LruCache<SuggestionCacheKey, List<String>>(SUGGESTION_CACHE_SIZE)
@@ -298,22 +303,24 @@ class StatisticalGlideTypingClassifier(
     }
 
     override fun getSuggestions(maxSuggestionCount: Int, gestureCompleted: Boolean): List<String> {
-        return getSuggestions(maxSuggestionCount, gestureCompleted, previousWord = null)
+        return getSuggestions(maxSuggestionCount, gestureCompleted, previousWord = null, prevPrevWord = null)
     }
 
     fun getSuggestions(
         maxSuggestionCount: Int,
         gestureCompleted: Boolean,
         previousWord: String?,
+        prevPrevWord: String? = null,
     ): List<String> {
         if (!ready || gesture.isEmpty) return emptyList()
         val normalizedPrev = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        val lookupKey = SuggestionCacheKey(this.gesture, maxSuggestionCount, normalizedPrev)
+        val normalizedPrevPrev = prevPrevWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val lookupKey = SuggestionCacheKey(this.gesture, maxSuggestionCount, normalizedPrev, normalizedPrevPrev)
         return when (val cached = lruSuggestionCache.get(lookupKey)) {
             null -> {
-                val suggestions = unCachedGetSuggestions(maxSuggestionCount, normalizedPrev)
+                val suggestions = unCachedGetSuggestions(maxSuggestionCount, normalizedPrev, normalizedPrevPrev)
                 lruSuggestionCache.put(
-                    SuggestionCacheKey(this.gesture.clone(), maxSuggestionCount, normalizedPrev),
+                    SuggestionCacheKey(this.gesture.clone(), maxSuggestionCount, normalizedPrev, normalizedPrevPrev),
                     suggestions,
                 )
                 suggestions
@@ -322,7 +329,11 @@ class StatisticalGlideTypingClassifier(
         }
     }
 
-    private fun unCachedGetSuggestions(maxSuggestionCount: Int, previousWord: String?): List<String> {
+    private fun unCachedGetSuggestions(
+        maxSuggestionCount: Int,
+        previousWord: String?,
+        prevPrevWord: String?,
+    ): List<String> {
         val candidates = ArrayList<String>(maxSuggestionCount + 1)
         val candidateScores = ArrayList<Float>(maxSuggestionCount + 1) // higher log-score is better
         val sampleKey = keys.firstOrNull() ?: return emptyList()
@@ -356,7 +367,8 @@ class StatisticalGlideTypingClassifier(
 
             val rawFreqNorm = frequencyProvider(subtype, word).toFloat()
             val freqPrior = (((rawFreqNorm * 255f) - 128f) / 127f).coerceIn(0f, 1f)
-            val contextBoost = contextBoostProvider(subtype, previousWord, word)
+            val contextBoost = trigramContextBoostProvider?.invoke(subtype, prevPrevWord, previousWord, word)
+                ?: contextBoostProvider(subtype, previousWord, word)
             val acronymPenalty = if (isAllCapsAcronym(word)) {
                 (ACRONYM_GLIDE_PENALTY - contextBoost.coerceAtLeast(0f) * ACRONYM_BOOST_RELIEF).coerceAtLeast(0f)
             } else {

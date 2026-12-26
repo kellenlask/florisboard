@@ -64,6 +64,13 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 else -> "ime/dict/data.json"
             }
         }
+
+        private fun ngramAssetPathForLanguage(language: String): String? {
+            return when (language.lowercase()) {
+                "en" -> "ime/dict/en_ngrams.txt"
+                else -> null
+            }
+        }
     }
 
     private val appContext by context.appContext()
@@ -148,6 +155,18 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             }
 
             val personalModel = getOrCreatePersonalModel(lang, locale)
+            // Load bundled bigram/trigram asset if available for this language
+            ngramAssetPathForLanguage(lang)?.let { ngramPath ->
+                if (personalModel.bundledModel.isEmpty) {
+                    try {
+                        appContext.assets.open(ngramPath).bufferedReader().use { reader ->
+                            personalModel.bundledModel = BundledNgramModel.parse(reader)
+                        }
+                    } catch (e: Exception) {
+                        flogError { "Failed to load bundled n-grams for language '$lang': $e" }
+                    }
+                }
+            }
             val shortcutsMap = HashMap<String, MutableList<Pair<String, Int>>>()
             fun upsertUserWord(rawWord: String, rawFreq: Int, rawShortcut: String? = null) {
                 val w = rawWord.trim()
@@ -251,7 +270,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             if (textBefore.isEmpty() || !textBefore.last().isWhitespace() || textBefore.last() == '\n') {
                 return emptyList()
             }
-            val prevWord = PersonalLanguageModel.extractPreviousWordBeforeActive(textBefore) ?: return emptyList()
+            val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsBeforeActive(textBefore)
+            if (prevWord == null) return emptyList()
             val suppressed = getSuppressedWordsSet()
             val nextWords = personalModel.predictNextWords(
                 prevWord = prevWord,
@@ -263,6 +283,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                         engine.canonicalWord(wordKey)
                     }
                 },
+                prevPrevWord = prevPrevWord,
             )
             return nextWords.map { word ->
                 WordSuggestionCandidate(
@@ -274,7 +295,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             }
         }
 
-        val prevWord = PersonalLanguageModel.extractPreviousWordBeforeActive(textBefore)
+        val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsBeforeActive(textBefore)
         val isTitleCase = composingWord.first().isUpperCase() &&
             (composingWord.length == 1 || composingWord.drop(1).all { it.isLowerCase() })
         val isAllCaps = composingWord.length > 1 && composingWord.all { it.isUpperCase() }
@@ -287,7 +308,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             rawInput = composingWord,
             maxCount = maxCandidateCount,
             layoutId = subtype.layoutId,
-            personalBoostProvider = { cand -> personalModel.getContextBoost(prevWord, cand) },
+            personalBoostProvider = { cand -> personalModel.getContextBoost(prevWord, cand, prevPrevWord) },
         )
 
         // User dictionary words are already merged into WordSuggestionEngine at load/add time,
@@ -559,16 +580,26 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         return dict.getOrDefault(word, 0) / 255.0
     }
 
-    fun getContextBoostSync(subtype: Subtype, previousWord: String?, word: String): Float {
+    fun getContextBoostSync(
+        subtype: Subtype,
+        previousWord: String?,
+        word: String,
+        prevPrevWord: String? = null,
+    ): Float {
         val lang = langCodeFor(subtype)
         val model = personalModelByLanguage[lang] ?: return 0f
-        return model.getContextBoost(previousWord, word)
+        return model.getContextBoost(previousWord, word, prevPrevWord)
     }
 
-    override suspend fun getContextBoostForWord(subtype: Subtype, previousWord: String?, word: String): Float {
+    override suspend fun getContextBoostForWord(
+        subtype: Subtype,
+        previousWord: String?,
+        word: String,
+        prevPrevWord: String?,
+    ): Float {
         val lang = langCodeFor(subtype)
         val model = personalModelByLanguage[lang] ?: getOrCreatePersonalModel(lang, subtype.primaryLocale.base)
-        return model.getContextBoost(previousWord, word)
+        return model.getContextBoost(previousWord, word, prevPrevWord)
     }
 
     override suspend fun recordWordCommitted(
@@ -577,6 +608,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         previousWord: String?,
         weight: Float,
         isPrivateSession: Boolean,
+        prevPrevWord: String?,
     ) {
         if (isPrivateSession) return
         val lang = langCodeFor(subtype)
@@ -584,7 +616,7 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         val lower = PersonalLanguageModel.normalizeApostrophe(word.trim()).lowercase(locale)
         if (getSuppressedWordsSet().contains(lower)) return
         val model = getOrCreatePersonalModel(lang, locale)
-        if (model.recordWord(word, previousWord, weight)) {
+        if (model.recordWord(word, previousWord, weight, prevPrevWord)) {
             schedulePersonalModelSave(lang, model)
             tryOrNull { glideTypingManager.onLanguageModelUpdated() }
         }
@@ -595,11 +627,12 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         word: String,
         previousWord: String?,
         weight: Float,
+        prevPrevWord: String?,
     ) {
         val lang = langCodeFor(subtype)
         val locale = subtype.primaryLocale.base
         val model = getOrCreatePersonalModel(lang, locale)
-        model.undoWord(word, previousWord, weight)
+        model.undoWord(word, previousWord, weight, prevPrevWord)
         schedulePersonalModelSave(lang, model)
         tryOrNull { glideTypingManager.onLanguageModelUpdated() }
     }

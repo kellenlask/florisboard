@@ -104,12 +104,14 @@ class ImeController(
     private var lastGestureHadLeadingSpace: Boolean = false
     private var lastGestureCommittedWord: String? = null
     private var lastGesturePrevWord: String? = null
+    private var lastGesturePrevPrevWord: String? = null
 
     private fun clearLastGestureCommit() {
         lastGestureCommitLength = 0
         lastGestureHadLeadingSpace = false
         lastGestureCommittedWord = null
         lastGesturePrevWord = null
+        lastGesturePrevPrevWord = null
     }
     private val nlpManagerOrNull
         get() = try {
@@ -402,14 +404,15 @@ class ImeController(
                 rawText.isNotEmpty() &&
                 (rawText[0].isWhitespace() || rawText[0] in ".,!?;:)")
             ) {
-                PersonalLanguageModel.extractCompletedWordAndPrev(textBefore)
-                    ?.let { (prevWord, completedWord) ->
+                PersonalLanguageModel.extractCompletedWordAndContext(textBefore)
+                    ?.let { (prevPrevWord, prevWord, completedWord) ->
                         nlpManagerOrNull?.recordWordCommitted(
                             subtype = subtypeManager.activeSubtype,
                             word = if (autoCapStandaloneI) "I" else completedWord,
                             previousWord = prevWord,
                             weight = 1.0f,
                             isPrivateSession = false,
+                            prevPrevWord = prevPrevWord,
                         )
                     }
             }
@@ -557,6 +560,7 @@ class ImeController(
                 }
                 val rejectedWord = lastGestureCommittedWord
                 val rejectedPrev = lastGesturePrevWord
+                val rejectedPrevPrev = lastGesturePrevPrevWord
                 clearLastGestureCommit()
                 if (rejectedWord != null && isLearningAllowed()) {
                     nlpManagerOrNull?.undoWordCommitted(
@@ -564,6 +568,7 @@ class ImeController(
                         word = rejectedWord,
                         previousWord = rejectedPrev,
                         weight = 1.0f,
+                        prevPrevWord = rejectedPrevPrev,
                     )
                 }
                 replaceCharactersBeforeCursor(deleteCount, "")
@@ -690,7 +695,7 @@ class ImeController(
             if (rawWord.isEmpty() || state.editor.info.isRawInputEditor) return false
             val casedWord = fixCase(rawWord, state.flags.inputShiftState)
             val textBefore = state.content.surroundingText.textBefore
-            val prevWord = PersonalLanguageModel.extractPreviousWordForGlide(textBefore)
+            val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsForGlide(textBefore)
             val needsLeadingSpace = state.content.selection.isCollapsed() &&
                 shouldInsertLeadingSpace(textBefore, casedWord)
             val textToEmit = if (needsLeadingSpace) " $casedWord" else casedWord
@@ -701,6 +706,7 @@ class ImeController(
             lastGestureHadLeadingSpace = needsLeadingSpace
             lastGestureCommittedWord = rawWord
             lastGesturePrevWord = prevWord
+            lastGesturePrevPrevWord = prevPrevWord
             if (isLearningAllowed()) {
                 nlpManagerOrNull?.recordWordCommitted(
                     subtype = subtypeManager.activeSubtype,
@@ -708,6 +714,7 @@ class ImeController(
                     previousWord = prevWord,
                     weight = 1.0f,
                     isPrivateSession = false,
+                    prevPrevWord = prevPrevWord,
                 )
             }
             reevaluateInputShiftState()
@@ -723,6 +730,7 @@ class ImeController(
                 val countToReplace = lastGestureCommitLength
                 val wrongWord = lastGestureCommittedWord
                 val prevWord = lastGesturePrevWord
+                val prevPrevWord = lastGesturePrevPrevWord
                 replaceCharactersBeforeCursor(countToReplace, replacement)
                 lastGestureCommitLength = replacement.length
                 lastGestureCommittedWord = text
@@ -733,6 +741,7 @@ class ImeController(
                             word = wrongWord,
                             previousWord = prevWord,
                             weight = 1.0f,
+                            prevPrevWord = prevPrevWord,
                         )
                     }
                     nlpManagerOrNull?.recordWordCommitted(
@@ -741,13 +750,14 @@ class ImeController(
                         previousWord = prevWord,
                         weight = 2.5f,
                         isPrivateSession = false,
+                        prevPrevWord = prevPrevWord,
                     )
                 }
                 nlpManagerOrNull?.clearSuggestions()
                 return true
             }
 
-            val prevWord = PersonalLanguageModel.extractPreviousWordBeforeActive(
+            val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsBeforeActive(
                 state.content.surroundingText.textBefore
             )
             val composition = state.content.composition
@@ -763,6 +773,7 @@ class ImeController(
                             previousWord = prevWord,
                             weight = 1.5f,
                             isPrivateSession = false,
+                            prevPrevWord = prevPrevWord,
                         )
                     }
                     nlpManagerOrNull?.clearSuggestions()
@@ -791,6 +802,7 @@ class ImeController(
                             previousWord = prevWord,
                             weight = 1.5f,
                             isPrivateSession = false,
+                            prevPrevWord = prevPrevWord,
                         )
                     }
                     nlpManagerOrNull?.clearSuggestions()
@@ -814,6 +826,7 @@ class ImeController(
                     previousWord = prevWord,
                     weight = 1.5f,
                     isPrivateSession = false,
+                    prevPrevWord = prevPrevWord,
                 )
             }
             reevaluateInputShiftState()

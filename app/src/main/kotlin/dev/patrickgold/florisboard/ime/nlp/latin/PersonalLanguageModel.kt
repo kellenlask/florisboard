@@ -43,9 +43,10 @@ class PersonalLanguageModel(
 ) {
     @Serializable
     private data class SerializedModel(
-        val version: Int = 1,
+        val version: Int = 2,
         val unigrams: Map<String, Float> = emptyMap(),
         val bigrams: Map<String, Map<String, Float>> = emptyMap(),
+        val trigrams: Map<String, Map<String, Float>> = emptyMap(),
         val displayCase: Map<String, String> = emptyMap(),
     )
 
@@ -53,6 +54,8 @@ class PersonalLanguageModel(
         private const val MAX_UNIGRAMS = 10_000
         private const val MAX_BIGRAM_CONTEXTS = 3_000
         private const val MAX_FOLLOWERS_PER_CONTEXT = 24
+        private const val MAX_TRIGRAM_CONTEXTS = 2_000
+        private const val MAX_TRIGRAM_FOLLOWERS = 8
         private const val MIN_KEEP_COUNT = 0.25f
         private const val DECAY_FACTOR = 0.92f
         private const val DECAY_TRIGGER_EVENTS = 500
@@ -65,7 +68,15 @@ class PersonalLanguageModel(
         private const val PERSONAL_BIGRAM_PROB_SCALE = 1.40f
         private const val PERSONAL_BIGRAM_MAX_BOOST = 3.2f
 
-        // Modest baseline boost for built-in English seed pairs so personal habits always win once learned
+        private const val PERSONAL_TRIGRAM_COUNT_SCALE = 0.65f
+        private const val PERSONAL_TRIGRAM_PROB_SCALE = 1.25f
+        private const val PERSONAL_TRIGRAM_MAX_BOOST = 2.2f
+
+        // Cap combined unigram + bigram + trigram boost so strong personal habits never override
+        // a clearly distinct deliberate swipe gesture.
+        private const val MAX_TOTAL_CONTEXT_BOOST = 4.6f
+
+        // Modest baseline boost for built-in English seed pairs (used as fallback when no bundled model is loaded)
         private const val SEED_BIGRAM_TOP_BOOST = 0.50f
         private const val SEED_BIGRAM_MIN_BOOST = 0.25f
 
@@ -95,46 +106,74 @@ class PersonalLanguageModel(
         }
 
         /**
+         * Extracts up to two completed words (`prevPrevWord` to `prevWord`) immediately preceding
+         * the cursor for glide context, stopping at sentence boundaries (`. ! ? ; \n`).
+         */
+        fun extractContextWordsForGlide(textBefore: CharSequence): Pair<String?, String?> {
+            if (textBefore.isEmpty()) return null to null
+            var end = textBefore.length
+            while (end > 0 && textBefore[end - 1].isWhitespace()) {
+                if (textBefore[end - 1] == '\n' || textBefore[end - 1] == '\r') return null to null
+                end--
+            }
+            if (end == 0) return null to null
+            val lastNonSpace = textBefore[end - 1]
+            if (lastNonSpace in SENTENCE_BOUNDARY_CHARS || !isWordChar(lastNonSpace)) {
+                return null to null
+            }
+            var start1 = end
+            while (start1 > 0 && isWordChar(textBefore[start1 - 1])) {
+                start1--
+            }
+            if (start1 >= end) return null to null
+            val prevWord = textBefore.substring(start1, end)
+            val prevPrevWord = extractWordEndingBefore(textBefore, start1)
+            return prevPrevWord to prevWord
+        }
+
+        /**
          * Extracts the completed word immediately preceding the cursor for glide context.
          * Works both when a space was typed (`"I "`) and immediately after a prior glide commit (`"I"`).
          * Returns null across sentence boundaries (`. ! ? ; \n`) or empty text.
          */
         fun extractPreviousWordForGlide(textBefore: CharSequence): String? {
-            if (textBefore.isEmpty()) return null
-            var end = textBefore.length
-            while (end > 0 && textBefore[end - 1].isWhitespace()) {
-                if (textBefore[end - 1] == '\n' || textBefore[end - 1] == '\r') return null
-                end--
-            }
-            if (end == 0) return null
-            val lastNonSpace = textBefore[end - 1]
-            if (lastNonSpace in SENTENCE_BOUNDARY_CHARS || !isWordChar(lastNonSpace)) {
-                return null
-            }
-            var start = end
-            while (start > 0 && isWordChar(textBefore[start - 1])) {
-                start--
-            }
-            return if (start < end) textBefore.substring(start, end) else null
+            return extractContextWordsForGlide(textBefore).second
         }
 
         /**
-         * Extracts the completed word before the currently composing word (or before trailing whitespace).
-         * Examples:
-         * - `"see you "` -> `"you"`
-         * - `"see yo"` -> `"see"`
-         * - `"Hello. wo"` -> `null` (sentence boundary)
-         * - `"hello"` -> `null` (no preceding word)
+         * Extracts up to two completed words (`prevPrevWord` to `prevWord`) before the currently
+         * composing word (or before trailing whitespace).
          */
-        fun extractPreviousWordBeforeActive(textBefore: CharSequence): String? {
-            if (textBefore.isEmpty()) return null
+        fun extractContextWordsBeforeActive(textBefore: CharSequence): Pair<String?, String?> {
+            if (textBefore.isEmpty()) return null to null
             var idx = textBefore.length
             // Skip any active partial word currently being typed
             while (idx > 0 && isWordChar(textBefore[idx - 1])) {
                 idx--
             }
-            if (idx == 0) return null
+            if (idx == 0) return null to null
             // Must have horizontal whitespace separating the previous word
+            var sawSpace = false
+            while (idx > 0 && textBefore[idx - 1].isWhitespace()) {
+                if (textBefore[idx - 1] == '\n' || textBefore[idx - 1] == '\r') return null to null
+                sawSpace = true
+                idx--
+            }
+            if (!sawSpace || idx == 0) return null to null
+            val prevLast = textBefore[idx - 1]
+            if (prevLast in SENTENCE_BOUNDARY_CHARS || !isWordChar(prevLast)) return null to null
+            var start1 = idx
+            while (start1 > 0 && isWordChar(textBefore[start1 - 1])) {
+                start1--
+            }
+            if (start1 >= idx) return null to null
+            val prevWord = textBefore.substring(start1, idx)
+            val prevPrevWord = extractWordEndingBefore(textBefore, start1)
+            return prevPrevWord to prevWord
+        }
+
+        private fun extractWordEndingBefore(textBefore: CharSequence, wordStart: Int): String? {
+            var idx = wordStart
             var sawSpace = false
             while (idx > 0 && textBefore[idx - 1].isWhitespace()) {
                 if (textBefore[idx - 1] == '\n' || textBefore[idx - 1] == '\r') return null
@@ -142,8 +181,8 @@ class PersonalLanguageModel(
                 idx--
             }
             if (!sawSpace || idx == 0) return null
-            val prevLast = textBefore[idx - 1]
-            if (prevLast in SENTENCE_BOUNDARY_CHARS || !isWordChar(prevLast)) return null
+            val ch = textBefore[idx - 1]
+            if (ch in SENTENCE_BOUNDARY_CHARS || !isWordChar(ch)) return null
             var start = idx
             while (start > 0 && isWordChar(textBefore[start - 1])) {
                 start--
@@ -152,10 +191,17 @@ class PersonalLanguageModel(
         }
 
         /**
-         * When a user finishes typing a word by inserting space or punctuation, extracts
-         * `(prevWord, completedWord)` from `textBefore` (before the delimiter is appended).
+         * Extracts the completed word before the currently composing word (or before trailing whitespace).
          */
-        fun extractCompletedWordAndPrev(textBefore: CharSequence): Pair<String?, String>? {
+        fun extractPreviousWordBeforeActive(textBefore: CharSequence): String? {
+            return extractContextWordsBeforeActive(textBefore).second
+        }
+
+        /**
+         * When a user finishes typing a word by inserting space or punctuation, extracts
+         * `(prevPrevWord, prevWord, completedWord)` from `textBefore` (before the delimiter is appended).
+         */
+        fun extractCompletedWordAndContext(textBefore: CharSequence): Triple<String?, String?, String>? {
             if (textBefore.isEmpty()) return null
             val end = textBefore.length
             if (!isWordChar(textBefore[end - 1])) return null
@@ -165,7 +211,16 @@ class PersonalLanguageModel(
             }
             if (start == end) return null
             val completed = textBefore.substring(start, end)
-            val prev = if (start > 0) extractPreviousWordBeforeActive(textBefore) else null
+            val (prevPrev, prev) = if (start > 0) extractContextWordsBeforeActive(textBefore) else (null to null)
+            return Triple(prevPrev, prev, completed)
+        }
+
+        /**
+         * When a user finishes typing a word by inserting space or punctuation, extracts
+         * `(prevWord, completedWord)` from `textBefore` (before the delimiter is appended).
+         */
+        fun extractCompletedWordAndPrev(textBefore: CharSequence): Pair<String?, String>? {
+            val (_, prev, completed) = extractCompletedWordAndContext(textBefore) ?: return null
             return prev to completed
         }
 
@@ -267,8 +322,13 @@ class PersonalLanguageModel(
     private val unigrams = ConcurrentHashMap<String, Float>()
     private val bigrams = ConcurrentHashMap<String, ConcurrentHashMap<String, Float>>()
     private val bigramTotals = ConcurrentHashMap<String, Float>()
+    private val trigrams = ConcurrentHashMap<String, ConcurrentHashMap<String, Float>>()
+    private val trigramTotals = ConcurrentHashMap<String, Float>()
     private val displayCase = ConcurrentHashMap<String, String>()
     private val mutationLock = Any()
+
+    @Volatile
+    var bundledModel: BundledNgramModel = BundledNgramModel.Empty
 
     @Volatile
     private var dirty = false
@@ -283,14 +343,20 @@ class PersonalLanguageModel(
     }
 
     /**
-     * Records a committed word and optional preceding word with the given [weight].
+     * Records a committed word and optional preceding 1- or 2-word context with the given [weight].
      * Use weight `1.0f` for regular commits, `1.5f` for tapped completions, and `2.5f` for Smartbar corrections.
      */
-    fun recordWord(rawWord: String, rawPrevWord: String? = null, weight: Float = 1.0f): Boolean {
+    fun recordWord(
+        rawWord: String,
+        rawPrevWord: String? = null,
+        weight: Float = 1.0f,
+        rawPrevPrevWord: String? = null,
+    ): Boolean {
         if (weight <= 0f || !isLearnableWord(rawWord)) return false
         val trimmed = normalizeApostrophe(rawWord.trim())
         val key = trimmed.lowercase(locale)
         val prevKey = rawPrevWord?.takeIf { isLearnableWord(it) }?.let { normalizeKey(it) }
+        val prevPrevKey = rawPrevPrevWord?.takeIf { isLearnableWord(it) }?.let { normalizeKey(it) }
 
         synchronized(mutationLock) {
             val newUni = (unigrams[key] ?: 0f) + weight
@@ -321,12 +387,27 @@ class PersonalLanguageModel(
                 followers[key] = newBi
                 bigramTotals[prevKey] = (bigramTotals[prevKey] ?: 0f) + weight
                 if (followers.size > MAX_FOLLOWERS_PER_CONTEXT) {
-                    trimFollowersLocked(prevKey, followers)
+                    trimFollowersLocked(prevKey, followers, bigramTotals, MAX_FOLLOWERS_PER_CONTEXT)
+                }
+
+                if (prevPrevKey != null) {
+                    val triCtx = "$prevPrevKey $prevKey"
+                    val triFollowers = trigrams.getOrPut(triCtx) { ConcurrentHashMap() }
+                    triFollowers[key] = (triFollowers[key] ?: 0f) + weight
+                    trigramTotals[triCtx] = (trigramTotals[triCtx] ?: 0f) + weight
+                    if (triFollowers.size > MAX_TRIGRAM_FOLLOWERS) {
+                        trimFollowersLocked(triCtx, triFollowers, trigramTotals, MAX_TRIGRAM_FOLLOWERS)
+                    }
                 }
             }
 
             eventsSinceDecay++
-            if (eventsSinceDecay >= DECAY_TRIGGER_EVENTS || unigrams.size > MAX_UNIGRAMS || bigrams.size > MAX_BIGRAM_CONTEXTS) {
+            if (
+                eventsSinceDecay >= DECAY_TRIGGER_EVENTS ||
+                unigrams.size > MAX_UNIGRAMS ||
+                bigrams.size > MAX_BIGRAM_CONTEXTS ||
+                trigrams.size > MAX_TRIGRAM_CONTEXTS
+            ) {
                 applyDecayAndPruneLocked()
                 eventsSinceDecay = 0
             }
@@ -355,10 +436,16 @@ class PersonalLanguageModel(
      * Reverts a recently recorded word (e.g. when the user immediately backspaces a mis-glided word
      * or replaces it with an alternate Smartbar candidate).
      */
-    fun undoWord(rawWord: String, rawPrevWord: String? = null, weight: Float = 1.0f) {
+    fun undoWord(
+        rawWord: String,
+        rawPrevWord: String? = null,
+        weight: Float = 1.0f,
+        rawPrevPrevWord: String? = null,
+    ) {
         if (weight <= 0f || !isLearnableWord(rawWord)) return
         val key = normalizeKey(rawWord)
         val prevKey = rawPrevWord?.takeIf { isLearnableWord(it) }?.let { normalizeKey(it) }
+        val prevPrevKey = rawPrevPrevWord?.takeIf { isLearnableWord(it) }?.let { normalizeKey(it) }
 
         synchronized(mutationLock) {
             val curUni = unigrams[key]
@@ -386,13 +473,34 @@ class PersonalLanguageModel(
                     }
                     dirty = true
                 }
+                if (prevPrevKey != null) {
+                    val triCtx = "$prevPrevKey $prevKey"
+                    val triFollowers = trigrams[triCtx]
+                    val curTri = triFollowers?.get(key)
+                    if (triFollowers != null && curTri != null) {
+                        val next = curTri - weight
+                        val delta = curTri - next.coerceAtLeast(0f)
+                        if (next < MIN_KEEP_COUNT) {
+                            triFollowers.remove(key)
+                        } else {
+                            triFollowers[key] = next
+                        }
+                        if (triFollowers.isEmpty()) {
+                            trigrams.remove(triCtx)
+                            trigramTotals.remove(triCtx)
+                        } else {
+                            trigramTotals[triCtx] = ((trigramTotals[triCtx] ?: 0f) - delta).coerceAtLeast(0f)
+                        }
+                        dirty = true
+                    }
+                }
             }
         }
     }
 
     /**
-     * Permanently removes a word from personal unigrams and bigrams (called when the user
-     * removes a word from the dictionary via Smartbar long-press).
+     * Permanently removes a word from personal unigrams, bigrams, and trigrams (called when the
+     * user removes a word from the dictionary via Smartbar long-press).
      */
     fun removeWord(rawWord: String) {
         val key = normalizeKey(rawWord)
@@ -421,6 +529,31 @@ class PersonalLanguageModel(
                 bigrams.remove(ctx)
                 bigramTotals.remove(ctx)
             }
+
+            val triCtxToRemove = ArrayList<String>()
+            for ((ctx, followers) in trigrams) {
+                val spaceIdx = ctx.indexOf(' ')
+                val matchesCtx = spaceIdx > 0 &&
+                    (ctx.substring(0, spaceIdx) == key || ctx.substring(spaceIdx + 1) == key)
+                if (matchesCtx) {
+                    triCtxToRemove.add(ctx)
+                    changed = true
+                } else {
+                    val removed = followers.remove(key)
+                    if (removed != null) {
+                        changed = true
+                        if (followers.isEmpty()) {
+                            triCtxToRemove.add(ctx)
+                        } else {
+                            trigramTotals[ctx] = ((trigramTotals[ctx] ?: 0f) - removed).coerceAtLeast(0f)
+                        }
+                    }
+                }
+            }
+            for (ctx in triCtxToRemove) {
+                trigrams.remove(ctx)
+                trigramTotals.remove(ctx)
+            }
             if (changed) dirty = true
         }
     }
@@ -435,53 +568,95 @@ class PersonalLanguageModel(
     }
 
     /**
-     * Additive log-likelihood boost from personal + seed bigram transition `prevWord -> word`.
+     * Additive log-likelihood boost from personal + bundled/seed bigram transition `prevWord -> word`.
      */
     fun getBigramBoost(prevWord: String?, word: String): Float {
         if (prevWord.isNullOrBlank()) return 0f
         val prevKey = normalizeKey(prevWord)
         val wordKey = normalizeKey(word)
 
+        var personalBoost = 0f
         val personalCount = bigrams[prevKey]?.get(wordKey) ?: 0f
         if (personalCount > 0f) {
             val total = bigramTotals[prevKey] ?: personalCount
             val condProb = personalCount / (total + 2.0f)
             val rawBoost = PERSONAL_BIGRAM_COUNT_SCALE * ln(1f + personalCount) +
                 PERSONAL_BIGRAM_PROB_SCALE * condProb
-            return min(PERSONAL_BIGRAM_MAX_BOOST, rawBoost)
+            personalBoost = min(PERSONAL_BIGRAM_MAX_BOOST, rawBoost)
         }
 
-        if (lang == "en") {
+        val bundled = bundledModel
+        val bundledBoost = if (!bundled.isEmpty) {
+            bundled.getBigramBoost(prevKey, wordKey)
+        } else if (lang == "en") {
             val seeds = ENGLISH_SEED_BIGRAMS[prevKey]
             if (seeds != null) {
                 val idx = seeds.indexOf(wordKey)
                 if (idx >= 0) {
                     val frac = if (seeds.size <= 1) 0f else idx.toFloat() / (seeds.size - 1).toFloat()
-                    return SEED_BIGRAM_TOP_BOOST - frac * (SEED_BIGRAM_TOP_BOOST - SEED_BIGRAM_MIN_BOOST)
+                    SEED_BIGRAM_TOP_BOOST - frac * (SEED_BIGRAM_TOP_BOOST - SEED_BIGRAM_MIN_BOOST)
+                } else {
+                    0f
                 }
+            } else {
+                0f
             }
+        } else {
+            0f
         }
-        return 0f
+        return maxOf(personalBoost, bundledBoost)
     }
 
     /**
-     * Combined personal unigram + bigram log-likelihood boost for scoring [word] after [prevWord].
+     * Additive log-likelihood boost from personal + bundled trigram transition
+     * `(prevPrevWord, prevWord) -> word`.
      */
-    fun getContextBoost(prevWord: String?, word: String): Float {
-        return getUnigramBoost(word) + getBigramBoost(prevWord, word)
+    fun getTrigramBoost(prevPrevWord: String?, prevWord: String?, word: String): Float {
+        if (prevPrevWord.isNullOrBlank() || prevWord.isNullOrBlank()) return 0f
+        val ppKey = normalizeKey(prevPrevWord)
+        val pKey = normalizeKey(prevWord)
+        val wordKey = normalizeKey(word)
+
+        var personalBoost = 0f
+        val triCtx = "$ppKey $pKey"
+        val personalCount = trigrams[triCtx]?.get(wordKey) ?: 0f
+        if (personalCount > 0f) {
+            val total = trigramTotals[triCtx] ?: personalCount
+            val condProb = personalCount / (total + 2.0f)
+            val rawBoost = PERSONAL_TRIGRAM_COUNT_SCALE * ln(1f + personalCount) +
+                PERSONAL_TRIGRAM_PROB_SCALE * condProb
+            personalBoost = min(PERSONAL_TRIGRAM_MAX_BOOST, rawBoost)
+        }
+
+        val bundledBoost = bundledModel.getTrigramBoost(ppKey, pKey, wordKey)
+        return maxOf(personalBoost, bundledBoost)
     }
 
     /**
-     * Predicts the most likely next words following [prevWord] for Smartbar next-word suggestions.
-     * Personal learned followers always rank ahead of built-in English seed pairs.
+     * Combined personal + bundled unigram, bigram, and trigram log-likelihood boost.
+     */
+    fun getContextBoost(prevWord: String?, word: String, prevPrevWord: String? = null): Float {
+        val total = getUnigramBoost(word) +
+            getBigramBoost(prevWord, word) +
+            getTrigramBoost(prevPrevWord, prevWord, word)
+        return min(MAX_TOTAL_CONTEXT_BOOST, total)
+    }
+
+    /**
+     * Predicts the most likely next words following `(prevPrevWord, prevWord)` for Smartbar
+     * next-word suggestions.
+     *
+     * Priority hierarchy: personal trigrams -> personal bigrams -> bundled trigrams -> bundled bigrams.
      */
     fun predictNextWords(
         prevWord: String,
         maxCount: Int,
         canonicalFormatter: (String) -> String? = { it },
+        prevPrevWord: String? = null,
     ): List<String> {
         if (maxCount <= 0 || prevWord.isBlank()) return emptyList()
         val prevKey = normalizeKey(prevWord)
+        val prevPrevKey = prevPrevWord?.takeIf { it.isNotBlank() }?.let { normalizeKey(it) }
         val results = ArrayList<String>(maxCount)
         val seen = HashSet<String>(maxCount * 2)
 
@@ -494,24 +669,65 @@ class PersonalLanguageModel(
             results.add(formatted)
         }
 
-        val personalFollowers = bigrams[prevKey]
-        if (personalFollowers != null && personalFollowers.isNotEmpty()) {
-            val ranked = personalFollowers.entries
-                .sortedByDescending { (w, biCount) ->
-                    biCount + 0.15f * ln(1f + (unigrams[w] ?: 0f))
+        // 1. Personal trigrams (highest specificity)
+        if (prevPrevKey != null) {
+            val personalTri = trigrams["$prevPrevKey $prevKey"]
+            if (personalTri != null && personalTri.isNotEmpty()) {
+                val ranked = personalTri.entries
+                    .sortedByDescending { (w, triCount) ->
+                        triCount + 0.15f * ln(1f + (unigrams[w] ?: 0f))
+                    }
+                for ((w, _) in ranked) {
+                    if (results.size >= maxCount) break
+                    tryEmit(w)
                 }
-            for ((w, _) in ranked) {
-                if (results.size >= maxCount) break
-                tryEmit(w)
             }
         }
 
-        if (results.size < maxCount && lang == "en") {
-            val seeds = ENGLISH_SEED_BIGRAMS[prevKey]
-            if (seeds != null) {
-                for (seed in seeds) {
+        // 2. Personal bigrams
+        if (results.size < maxCount) {
+            val personalFollowers = bigrams[prevKey]
+            if (personalFollowers != null && personalFollowers.isNotEmpty()) {
+                val ranked = personalFollowers.entries
+                    .sortedByDescending { (w, biCount) ->
+                        biCount + 0.15f * ln(1f + (unigrams[w] ?: 0f))
+                    }
+                for ((w, _) in ranked) {
                     if (results.size >= maxCount) break
-                    tryEmit(seed)
+                    tryEmit(w)
+                }
+            }
+        }
+
+        val bundled = bundledModel
+        // 3. Bundled trigrams (conversational phrases like "on my -> way", "let me -> know")
+        if (results.size < maxCount && prevPrevKey != null && !bundled.isEmpty) {
+            val bundledTri = bundled.getTrigramFollowers(prevPrevKey, prevKey)
+            if (bundledTri != null) {
+                for (w in bundledTri.words) {
+                    if (results.size >= maxCount) break
+                    tryEmit(w)
+                }
+            }
+        }
+
+        // 4. Bundled bigrams (or built-in English seed bigrams fallback)
+        if (results.size < maxCount) {
+            if (!bundled.isEmpty) {
+                val bundledBi = bundled.getBigramFollowers(prevKey)
+                if (bundledBi != null) {
+                    for (w in bundledBi.words) {
+                        if (results.size >= maxCount) break
+                        tryEmit(w)
+                    }
+                }
+            } else if (lang == "en") {
+                val seeds = ENGLISH_SEED_BIGRAMS[prevKey]
+                if (seeds != null) {
+                    for (seed in seeds) {
+                        if (results.size >= maxCount) break
+                        tryEmit(seed)
+                    }
                 }
             }
         }
@@ -523,16 +739,24 @@ class PersonalLanguageModel(
     fun bigramCount(prevWord: String, word: String): Float =
         bigrams[normalizeKey(prevWord)]?.get(normalizeKey(word)) ?: 0f
 
-    private fun trimFollowersLocked(ctx: String, followers: ConcurrentHashMap<String, Float>) {
+    fun trigramCount(prevPrevWord: String, prevWord: String, word: String): Float =
+        trigrams["${normalizeKey(prevPrevWord)} ${normalizeKey(prevWord)}"]?.get(normalizeKey(word)) ?: 0f
+
+    private fun trimFollowersLocked(
+        ctx: String,
+        followers: ConcurrentHashMap<String, Float>,
+        totals: ConcurrentHashMap<String, Float>,
+        maxFollowers: Int,
+    ) {
         val toRemove = followers.entries
             .sortedBy { it.value }
-            .take(followers.size - MAX_FOLLOWERS_PER_CONTEXT)
+            .take(followers.size - maxFollowers)
         var removedSum = 0f
         for ((k, v) in toRemove) {
             followers.remove(k)
             removedSum += v
         }
-        bigramTotals[ctx] = ((bigramTotals[ctx] ?: 0f) - removedSum).coerceAtLeast(0f)
+        totals[ctx] = ((totals[ctx] ?: 0f) - removedSum).coerceAtLeast(0f)
     }
 
     private fun applyDecayAndPruneLocked() {
@@ -547,8 +771,17 @@ class PersonalLanguageModel(
             for ((k, _) in drop) unigrams.remove(k)
         }
 
+        decayContextMapLocked(bigrams, bigramTotals, MAX_BIGRAM_CONTEXTS)
+        decayContextMapLocked(trigrams, trigramTotals, MAX_TRIGRAM_CONTEXTS)
+    }
+
+    private fun decayContextMapLocked(
+        map: ConcurrentHashMap<String, ConcurrentHashMap<String, Float>>,
+        totals: ConcurrentHashMap<String, Float>,
+        maxContexts: Int,
+    ) {
         val ctxToRemove = ArrayList<String>()
-        for ((ctx, followers) in bigrams) {
+        for ((ctx, followers) in map) {
             var newTotal = 0f
             val fIter = followers.entries.iterator()
             while (fIter.hasNext()) {
@@ -564,20 +797,20 @@ class PersonalLanguageModel(
             if (followers.isEmpty()) {
                 ctxToRemove.add(ctx)
             } else {
-                bigramTotals[ctx] = newTotal
+                totals[ctx] = newTotal
             }
         }
         for (ctx in ctxToRemove) {
-            bigrams.remove(ctx)
-            bigramTotals.remove(ctx)
+            map.remove(ctx)
+            totals.remove(ctx)
         }
-        if (bigrams.size > MAX_BIGRAM_CONTEXTS) {
-            val drop = bigramTotals.entries
+        if (map.size > maxContexts) {
+            val drop = totals.entries
                 .sortedBy { it.value }
-                .take(bigrams.size - MAX_BIGRAM_CONTEXTS)
+                .take(map.size - maxContexts)
             for ((ctx, _) in drop) {
-                bigrams.remove(ctx)
-                bigramTotals.remove(ctx)
+                map.remove(ctx)
+                totals.remove(ctx)
             }
         }
     }
@@ -591,29 +824,40 @@ class PersonalLanguageModel(
                 unigrams.clear()
                 bigrams.clear()
                 bigramTotals.clear()
+                trigrams.clear()
+                trigramTotals.clear()
                 displayCase.clear()
                 for ((w, c) in parsed.unigrams) {
                     if (c >= MIN_KEEP_COUNT) unigrams[w] = c
                 }
-                for ((ctx, followers) in parsed.bigrams) {
-                    val map = ConcurrentHashMap<String, Float>()
-                    var sum = 0f
-                    for ((f, c) in followers) {
-                        if (c >= MIN_KEEP_COUNT) {
-                            map[f] = c
-                            sum += c
-                        }
-                    }
-                    if (map.isNotEmpty()) {
-                        bigrams[ctx] = map
-                        bigramTotals[ctx] = sum
-                    }
-                }
+                loadContextMapLocked(parsed.bigrams, bigrams, bigramTotals)
+                loadContextMapLocked(parsed.trigrams, trigrams, trigramTotals)
                 displayCase.putAll(parsed.displayCase)
                 dirty = false
             }
         } catch (_: Throwable) {
             // Corrupt file should never break typing; start clean and overwrite on next save
+        }
+    }
+
+    private fun loadContextMapLocked(
+        source: Map<String, Map<String, Float>>,
+        target: ConcurrentHashMap<String, ConcurrentHashMap<String, Float>>,
+        totals: ConcurrentHashMap<String, Float>,
+    ) {
+        for ((ctx, followers) in source) {
+            val map = ConcurrentHashMap<String, Float>()
+            var sum = 0f
+            for ((f, c) in followers) {
+                if (c >= MIN_KEEP_COUNT) {
+                    map[f] = c
+                    sum += c
+                }
+            }
+            if (map.isNotEmpty()) {
+                target[ctx] = map
+                totals[ctx] = sum
+            }
         }
     }
 
@@ -627,9 +871,10 @@ class PersonalLanguageModel(
             if (!dirty) return
             dirty = false
             SerializedModel(
-                version = 1,
+                version = 2,
                 unigrams = HashMap(unigrams),
                 bigrams = bigrams.mapValues { (_, v) -> HashMap(v) },
+                trigrams = trigrams.mapValues { (_, v) -> HashMap(v) },
                 displayCase = HashMap(displayCase),
             )
         }

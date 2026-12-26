@@ -237,7 +237,7 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
         batch: PointBatch?,
         callback: (Boolean) -> Unit,
     ): Job {
-        val prevWord = PersonalLanguageModel.extractPreviousWordForGlide(
+        val (prevPrevWord, prevWord) = PersonalLanguageModel.extractContextWordsForGlide(
             imeController.snapshotState().content.surroundingText.textBefore
         )
         return scope.launch(Dispatchers.Default) {
@@ -255,7 +255,7 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
                     callback.invoke(false)
                     return@launch
                 }
-                glideTypingClassifier.getSuggestions(MAX_SUGGESTION_COUNT, commit, prevWord).also {
+                glideTypingClassifier.getSuggestions(MAX_SUGGESTION_COUNT, commit, prevWord, prevPrevWord).also {
                     callback.invoke(true)
                 }
             }

@@ -198,14 +198,19 @@ interface SuggestionProvider : NlpProvider {
     suspend fun getFrequencyForWord(subtype: Subtype, word: String): Double
 
     /**
-     * Returns an additive log-likelihood boost for [word] given personal usage frequency
-     * and optional [previousWord] bigram context.
+     * Returns an additive log-likelihood boost for [word] given personal + bundled usage frequency
+     * and optional `[prevPrevWord, previousWord]` n-gram context.
      */
-    suspend fun getContextBoostForWord(subtype: Subtype, previousWord: String?, word: String): Float = 0f
+    suspend fun getContextBoostForWord(
+        subtype: Subtype,
+        previousWord: String?,
+        word: String,
+        prevPrevWord: String? = null,
+    ): Float = 0f
 
     /**
-     * Records a committed word (and optional preceding word) into the local personal language model
-     * unless [isPrivateSession] is true.
+     * Records a committed word (and optional preceding 1- or 2-word context) into the local
+     * personal language model unless [isPrivateSession] is true.
      */
     suspend fun recordWordCommitted(
         subtype: Subtype,
@@ -213,6 +218,7 @@ interface SuggestionProvider : NlpProvider {
         previousWord: String?,
         weight: Float = 1.0f,
         isPrivateSession: Boolean = false,
+        prevPrevWord: String? = null,
     ) {}
 
     /**
@@ -223,6 +229,7 @@ interface SuggestionProvider : NlpProvider {
         word: String,
         previousWord: String?,
         weight: Float = 1.0f,
+        prevPrevWord: String? = null,
     ) {}
 
     /**

@@ -295,12 +295,17 @@ class NlpManager(context: Context) {
         return runBlocking { getSuggestionProvider(subtype).getFrequencyForWord(subtype, word) }
     }
 
-    fun getContextBoostForWord(subtype: Subtype, previousWord: String?, word: String): Float {
+    fun getContextBoostForWord(
+        subtype: Subtype,
+        previousWord: String?,
+        word: String,
+        prevPrevWord: String? = null,
+    ): Float {
         if (subtype.nlpProviders.suggestion == LatinLanguageProvider.ProviderId) {
-            return latinLanguageProvider.getContextBoostSync(subtype, previousWord, word)
+            return latinLanguageProvider.getContextBoostSync(subtype, previousWord, word, prevPrevWord)
         }
         return runBlocking {
-            getSuggestionProvider(subtype).getContextBoostForWord(subtype, previousWord, word)
+            getSuggestionProvider(subtype).getContextBoostForWord(subtype, previousWord, word, prevPrevWord)
         }
     }
 
@@ -310,6 +315,7 @@ class NlpManager(context: Context) {
         previousWord: String?,
         weight: Float = 1.0f,
         isPrivateSession: Boolean = false,
+        prevPrevWord: String? = null,
     ) {
         if (isPrivateSession) return
         scope.launch {
@@ -319,6 +325,7 @@ class NlpManager(context: Context) {
                 previousWord = previousWord,
                 weight = weight,
                 isPrivateSession = false,
+                prevPrevWord = prevPrevWord,
             )
         }
     }
@@ -328,6 +335,7 @@ class NlpManager(context: Context) {
         word: String,
         previousWord: String?,
         weight: Float = 1.0f,
+        prevPrevWord: String? = null,
     ) {
         scope.launch {
             getSuggestionProvider(subtype).undoWordCommitted(
@@ -335,6 +343,7 @@ class NlpManager(context: Context) {
                 word = word,
                 previousWord = previousWord,
                 weight = weight,
+                prevPrevWord = prevPrevWord,
             )
         }
     }

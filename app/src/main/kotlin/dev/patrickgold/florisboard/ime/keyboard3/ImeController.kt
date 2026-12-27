@@ -452,10 +452,9 @@ class ImeController(
             when (descriptor) {
                 // TODO once k3lp supports this remove
                 ImeActions.Delete -> emitForwardDelete()
-                // TODO evaluate use of modern cursor anchor API instead of sending raw key events
                 ImeActions.ArrowDown -> state.editor.sendDownUpKeyEvent(KeyEvent.KEYCODE_DPAD_DOWN)
-                ImeActions.ArrowLeft -> state.editor.sendDownUpKeyEvent(KeyEvent.KEYCODE_DPAD_LEFT)
-                ImeActions.ArrowRight -> state.editor.sendDownUpKeyEvent(KeyEvent.KEYCODE_DPAD_RIGHT)
+                ImeActions.ArrowLeft -> moveCursorHorizontally(-1)
+                ImeActions.ArrowRight -> moveCursorHorizontally(1)
                 ImeActions.ArrowUp -> state.editor.sendDownUpKeyEvent(KeyEvent.KEYCODE_DPAD_UP)
                 // TODO clipboard manager needs a rewrite to match the new state paradigm
                 ImeActions.ClipboardCopy -> {
@@ -548,6 +547,20 @@ class ImeController(
                 ImeActions.CompactLayoutToRight -> windowController?.actions?.compactLayoutToRight()
                 ImeActions.ExternalVoiceInput -> FlorisImeService.switchToVoiceInputMethod()
                 else -> super.emitDescriptor(descriptor)
+            }
+            reevaluateInputShiftState()
+        }
+
+        fun moveCursorHorizontally(deltaSteps: Int) {
+            if (deltaSteps == 0) return
+            clearLastGestureCommit()
+            val newPos = state.editor.moveCursorHorizontally(deltaSteps, state.content.selection)
+            if (newPos != null) {
+                state = state.copy(
+                    content = state.content.copy(
+                        selection = K3TextRange(newPos, newPos),
+                    ),
+                )
             }
             reevaluateInputShiftState()
         }

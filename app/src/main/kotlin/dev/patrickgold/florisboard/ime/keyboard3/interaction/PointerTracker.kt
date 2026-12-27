@@ -361,12 +361,8 @@ class PointerTracker(
                 val moveRight = steps > 0
                 val allowed = if (moveRight) spaceBarCursorRightEnabled else spaceBarCursorLeftEnabled
                 if (allowed) {
-                    val action = if (moveRight) ImeActions.ArrowRight else ImeActions.ArrowLeft
-                    val count = abs(steps)
                     imeController.updateState {
-                        repeat(count) {
-                            emit(action)
-                        }
+                        moveCursorHorizontally(steps)
                     }
                     interactionController.performFeedback(InteractionKind.KeyRepeat)
                 }
@@ -439,9 +435,9 @@ class PointerTracker(
                         trackedPointer.repeatJob?.cancel()
                         cancelMultiTap()
                         trackedOutputPointer.value = null
-                        val action = if (moveRight) ImeActions.ArrowRight else ImeActions.ArrowLeft
+                        val stepDelta = if (moveRight) 1 else -1
                         imeController.updateState {
-                            emit(action)
+                            moveCursorHorizontally(stepDelta)
                         }
                         interactionController.performFeedback(InteractionKind.KeyRepeat)
                         trackedSpaceBarCursorPointer.value = TrackedPointer.SpaceBarCursor(

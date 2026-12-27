@@ -19,6 +19,7 @@ package dev.patrickgold.florisboard.ime.keyboard3
 import android.content.ClipDescription
 import android.content.ContentUris
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -34,8 +35,12 @@ import org.k3lp.runtime.K3Editor
 import org.k3lp.runtime.K3SurroundingText
 import org.k3lp.runtime.K3TextRange
 import java.lang.ref.WeakReference
+import java.text.BreakIterator
 import kotlin.contracts.InvocationKind
 import kotlin.contracts.contract
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 open class ImeEditor(
     val ic: WeakReference<InputConnection>,
@@ -87,6 +92,79 @@ open class ImeEditor(
     fun deleteSurroundingText(charsBefore: Int, charsAfter: Int) {
         val ic = ic.get() ?: return
         ic.deleteSurroundingText(charsBefore, charsAfter)
+    }
+
+    /**
+     * Moves the text cursor horizontally by [deltaSteps] grapheme clusters (negative = left,
+     * positive = right).
+     *
+     * For normal text fields this uses [InputConnection.setSelection] directly instead of sending
+     * `KEYCODE_DPAD_LEFT`/`RIGHT` key events, preventing unhandled D-pad events from bubbling up
+     * to host app containers (such as Reddit's ViewPager/HorizontalPager post-swipe gesture) or
+     * shifting focus out of the editor. Raw terminal editors still receive D-pad key events.
+     *
+     * @return the new absolute cursor index if [InputConnection.setSelection] was used, or `null`
+     * if key events were dispatched or no input connection is active.
+     */
+    fun moveCursorHorizontally(deltaSteps: Int, fallbackSelection: K3TextRange): Int? {
+        if (deltaSteps == 0) return null
+        val ic = ic.get() ?: return null
+        if (info.isRawInputEditor) {
+            val keyCode = if (deltaSteps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+            repeat(abs(deltaSteps)) {
+                sendDownUpKeyEvent(keyCode)
+            }
+            return null
+        }
+
+        val fetchChars = max(64, abs(deltaSteps) * 6)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val surrounding = try {
+                ic.getSurroundingText(fetchChars, fetchChars, 0)
+            } catch (_: Throwable) {
+                null
+            }
+            if (surrounding != null && surrounding.offset >= 0 &&
+                surrounding.selectionStart >= 0 && surrounding.selectionEnd >= 0
+            ) {
+                val text = surrounding.text.toString()
+                val newRelPos = computeHorizontalCursorTarget(
+                    text = text,
+                    selStartInText = surrounding.selectionStart,
+                    selEndInText = surrounding.selectionEnd,
+                    deltaSteps = deltaSteps,
+                )
+                val targetAbs = (surrounding.offset + newRelPos).coerceAtLeast(0)
+                val currentStartAbs = surrounding.offset + surrounding.selectionStart
+                val currentEndAbs = surrounding.offset + surrounding.selectionEnd
+                if (targetAbs != currentStartAbs || currentStartAbs != currentEndAbs) {
+                    ic.setSelection(targetAbs, targetAbs)
+                }
+                return targetAbs
+            }
+        }
+
+        // Fallback for pre-API 31 or editors that return null from getSurroundingText
+        if (fallbackSelection.start < 0 || fallbackSelection.end < 0) return null
+        val before = ic.getTextBeforeCursor(fetchChars, 0)?.toString() ?: ""
+        val selected = ic.getSelectedText(0)?.toString() ?: ""
+        val after = ic.getTextAfterCursor(fetchChars, 0)?.toString() ?: ""
+        val combined = before + selected + after
+        val minSel = min(fallbackSelection.start, fallbackSelection.end)
+        val selStartInCombined = before.length
+        val selEndInCombined = before.length + selected.length
+        val newRelPos = computeHorizontalCursorTarget(
+            text = combined,
+            selStartInText = selStartInCombined,
+            selEndInText = selEndInCombined,
+            deltaSteps = deltaSteps,
+        )
+        val baseOffset = (minSel - before.length).coerceAtLeast(0)
+        val targetAbs = (baseOffset + newRelPos).coerceAtLeast(0)
+        if (targetAbs != fallbackSelection.start || fallbackSelection.start != fallbackSelection.end) {
+            ic.setSelection(targetAbs, targetAbs)
+        }
+        return targetAbs
     }
 
     fun performClipboardCopy(): Boolean {
@@ -248,5 +326,54 @@ open class ImeEditor(
             ic = WeakReference(null),
             info = FlorisEditorInfo.Unspecified,
         )
+
+        /**
+         * Pure grapheme-aware cursor stepping helper over a local text window.
+         *
+         * - Collapses a non-empty selection to its leading/trailing edge on the first step.
+         * - Steps by Unicode grapheme clusters (`BreakIterator.getCharacterInstance()`) so
+         *   emojis and surrogate pairs are never split in half.
+         * - Clamps cleanly within `[0, text.length]`.
+         */
+        internal fun computeHorizontalCursorTarget(
+            text: String,
+            selStartInText: Int,
+            selEndInText: Int,
+            deltaSteps: Int,
+        ): Int {
+            val len = text.length
+            val minSel = min(selStartInText, selEndInText).coerceIn(0, len)
+            val maxSel = max(selStartInText, selEndInText).coerceIn(0, len)
+            if (deltaSteps == 0) return minSel
+
+            var pos: Int
+            var remaining = abs(deltaSteps)
+            if (minSel != maxSel) {
+                pos = if (deltaSteps < 0) minSel else maxSel
+                remaining--
+            } else {
+                pos = minSel
+            }
+            if (remaining == 0) return pos
+
+            val bi = BreakIterator.getCharacterInstance()
+            bi.setText(text)
+            if (deltaSteps < 0) {
+                while (remaining > 0 && pos > 0) {
+                    val prev = bi.preceding(pos)
+                    if (prev == BreakIterator.DONE) break
+                    pos = prev
+                    remaining--
+                }
+            } else {
+                while (remaining > 0 && pos < len) {
+                    val next = bi.following(pos)
+                    if (next == BreakIterator.DONE) break
+                    pos = next
+                    remaining--
+                }
+            }
+            return pos.coerceIn(0, len)
+        }
     }
 }

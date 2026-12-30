@@ -651,6 +651,10 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
             key = "smartbar__flip_toggles",
             default = false,
         )
+        val pinEmojiButton = boolean(
+            key = "smartbar__pin_emoji_button",
+            default = true,
+        )
         val sharedActionsExpanded = boolean(
             key = "smartbar__shared_actions_expanded",
             default = false,

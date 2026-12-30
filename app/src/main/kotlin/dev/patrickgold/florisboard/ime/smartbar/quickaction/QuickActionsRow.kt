@@ -46,16 +46,20 @@ fun QuickActionsRow(
     val imeController = LocalImeController.current
 
     val flipToggles by prefs.smartbar.flipToggles.collectAsState()
+    val pinEmojiButton by prefs.smartbar.pinEmojiButton.collectAsState()
     val smartbarLayout by prefs.smartbar.layout.collectAsState()
     val actionArrangement by prefs.smartbar.actionArrangement.collectAsState()
     val sharedActionsExpanded by prefs.smartbar.sharedActionsExpanded.collectAsState()
 
-    val dynamicActions = remember(smartbarLayout, actionArrangement) {
+    val dynamicActions = remember(smartbarLayout, actionArrangement, pinEmojiButton) {
         if (smartbarLayout == SmartbarLayout.ACTIONS_ONLY && actionArrangement.stickyAction != null) {
             buildList {
                 add(actionArrangement.stickyAction!!)
                 addAll(actionArrangement.dynamicActions)
             }
+        } else if (pinEmojiButton && smartbarLayout != SmartbarLayout.ACTIONS_ONLY) {
+            val emojiAction = QuickAction.InsertK3Descriptor(ImeActions.ShowMediaPanel)
+            actionArrangement.dynamicActions.filterNot { it == emojiAction }
         } else {
             actionArrangement.dynamicActions
         }

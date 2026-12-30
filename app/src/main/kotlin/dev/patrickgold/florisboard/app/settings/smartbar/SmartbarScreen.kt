@@ -59,7 +59,7 @@ fun SmartbarScreen() {
             }
 
             SegmentedListColumn(title = stringRes(R.string.pref__smartbar__group_layout_specific__label)) {
-                val count = 3
+                val count = 4
                 ListPreference(
                     prefs.suggestion.displayMode,
                     shapes = ListItemDefaults.segmentedShapes(0, count),
@@ -69,8 +69,19 @@ fun SmartbarScreen() {
                     visibleIf = { prefs.smartbar.layout isNotEqualTo SmartbarLayout.ACTIONS_ONLY },
                 )
                 SwitchPreference(
-                    prefs.smartbar.flipToggles,
+                    prefs.smartbar.pinEmojiButton,
                     shapes = ListItemDefaults.segmentedShapes(1, count),
+                    title = "Pin emoji button",
+                    summary = "Keep the emoji picker button pinned next to voice input on the Smartbar",
+                    enabledIf = { prefs.smartbar.enabled isEqualTo true },
+                    visibleIf = {
+                        prefs.smartbar.layout isEqualTo SmartbarLayout.SUGGESTIONS_ACTIONS_SHARED ||
+                            prefs.smartbar.layout isEqualTo SmartbarLayout.SUGGESTIONS_ACTIONS_EXTENDED
+                    },
+                )
+                SwitchPreference(
+                    prefs.smartbar.flipToggles,
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
                     title = stringRes(R.string.pref__smartbar__flip_toggles__label),
                     summary = stringRes(R.string.pref__smartbar__flip_toggles__summary),
                     enabledIf = { prefs.smartbar.enabled isEqualTo true },
@@ -81,7 +92,7 @@ fun SmartbarScreen() {
                 )
                 ListPreference(
                     listPref = prefs.smartbar.extendedActionsPlacement,
-                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
                     title = stringRes(R.string.pref__smartbar__extended_actions_placement__label),
                     entries = enumDisplayEntriesOf(ExtendedActionsPlacement::class),
                     enabledIf = { prefs.smartbar.enabled isEqualTo true },

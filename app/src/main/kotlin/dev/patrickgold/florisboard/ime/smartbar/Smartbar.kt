@@ -58,8 +58,10 @@ import androidx.compose.ui.unit.dp
 import dev.patrickgold.florisboard.R
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.ime.keyboard.FlorisImeSizing
+import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
 import dev.patrickgold.florisboard.ime.nlp.NlpInlineAutofill
+import dev.patrickgold.florisboard.ime.smartbar.quickaction.QuickAction
 import dev.patrickgold.florisboard.ime.smartbar.quickaction.QuickActionButton
 import dev.patrickgold.florisboard.ime.smartbar.quickaction.QuickActionsRow
 import dev.patrickgold.florisboard.ime.smartbar.quickaction.ToggleOverflowPanelAction
@@ -90,6 +92,7 @@ private val NoExitTransition = ExitTransition.horizontalTween(0)
 
 private val AnimationTween = tween<Float>(AnimationDuration)
 private val NoAnimationTween = tween<Float>(0)
+private val PinnedEmojiQuickAction = QuickAction.InsertK3Descriptor(ImeActions.ShowMediaPanel)
 
 @Composable
 fun Smartbar() {
@@ -157,6 +160,7 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
 
     val smartbarLayout by prefs.smartbar.layout.collectAsState()
     val flipToggles by prefs.smartbar.flipToggles.collectAsState()
+    val pinEmojiButton by prefs.smartbar.pinEmojiButton.collectAsState()
     val sharedActionsExpanded by prefs.smartbar.sharedActionsExpanded.collectAsState()
     val extendedActionsExpanded by prefs.smartbar.extendedActionsExpanded.collectAsState()
 
@@ -289,6 +293,17 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
     }
 
     @Composable
+    fun PinnedEmojiAction() {
+        val actionArrangement by prefs.smartbar.actionArrangement.collectAsState()
+        if (pinEmojiButton && actionArrangement.stickyAction != PinnedEmojiQuickAction) {
+            QuickActionButton(
+                modifier = Modifier.padding(horizontal = 2.dp),
+                action = PinnedEmojiQuickAction,
+            )
+        }
+    }
+
+    @Composable
     fun StickyAction() {
         val actionArrangement by prefs.smartbar.actionArrangement.collectAsState()
 
@@ -306,7 +321,10 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
 
         if (action != null) {
             QuickActionButton(
-                modifier = Modifier.padding(horizontal = 4.dp),
+                modifier = Modifier.padding(
+                    start = if (pinEmojiButton && !flipToggles) 0.dp else 4.dp,
+                    end = if (pinEmojiButton && flipToggles) 0.dp else 4.dp,
+                ),
                 action = action,
             )
         } else {
@@ -352,9 +370,11 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
                 if (!flipToggles) {
                     SharedActionsToggle()
                     CenterContent()
+                    PinnedEmojiAction()
                     StickyAction()
                 } else {
                     StickyAction()
+                    PinnedEmojiAction()
                     CenterContent()
                     SharedActionsToggle()
                 }
@@ -364,9 +384,11 @@ private fun SmartbarMainRow(modifier: Modifier = Modifier) {
                 if (!flipToggles) {
                     ExtendedActionsToggle()
                     CenterContent()
+                    PinnedEmojiAction()
                     StickyAction()
                 } else {
                     StickyAction()
+                    PinnedEmojiAction()
                     CenterContent()
                     ExtendedActionsToggle()
                 }

@@ -277,7 +277,7 @@ fun InferenceLabScreen() {
                     prefs.llm.glideWeightPercent,
                     shapes = ListItemDefaults.segmentedShapes(4, count),
                     title = "LLM glide re-rank weight",
-                    valueLabel = { "${"%.2f".format(it / 100f)} (default 0.45)" },
+                    valueLabel = { "${"%.2f".format(it / 100f)} (default 0.65)" },
                     min = 0,
                     max = 150,
                     stepIncrement = 5,

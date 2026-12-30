@@ -159,6 +159,34 @@ class PointerTracker(
         private const val GLIDE_MIN_VELOCITY_PX_PER_MS = 0.08f
         private const val DEFAULT_GLIDE_KEY_WIDTH_FACTOR = 0.72f
         private const val MAX_TRAIL_POINTS = 256
+
+        // Spacebar cursor scrub activation guardrails so bottom-row letter taps/swipes never misfire:
+        // - Ignore initial touches in the top 32% of the spacebar (right under c/v/b/n/m)
+        // - Ignore initial touches in the outer 8% left/right edges (near comma/period)
+        // - Require a clearly horizontal drag (|dx| >= 1.6 * |dy|) staying inside the spacebar row
+        internal const val SPACE_BAR_SCRUB_TOP_INSET_FRACTION = 0.32f
+        internal const val SPACE_BAR_SCRUB_SIDE_INSET_FRACTION = 0.08f
+        internal const val SPACE_BAR_SCRUB_HORIZONTAL_RATIO = 1.6f
+
+        internal fun shouldActivateSpaceBarScrub(
+            downNormX: Float,
+            downNormY: Float,
+            moveNormY: Float,
+            keyBounds: Rect,
+            dxPx: Float,
+            dyPx: Float,
+            deadzonePx: Float,
+        ): Boolean {
+            val minScrubY = keyBounds.top + keyBounds.height * SPACE_BAR_SCRUB_TOP_INSET_FRACTION
+            val minScrubX = keyBounds.left + keyBounds.width * SPACE_BAR_SCRUB_SIDE_INSET_FRACTION
+            val maxScrubX = keyBounds.right - keyBounds.width * SPACE_BAR_SCRUB_SIDE_INSET_FRACTION
+            if (downNormY < minScrubY) return false
+            if (downNormX < minScrubX || downNormX > maxScrubX) return false
+            if (moveNormY < keyBounds.top) return false
+            val absDx = abs(dxPx)
+            val absDy = abs(dyPx)
+            return absDx >= deadzonePx && absDx >= absDy * SPACE_BAR_SCRUB_HORIZONTAL_RATIO
+        }
     }
 
     private val mutationGuard = Mutex()
@@ -427,7 +455,18 @@ class PointerTracker(
             } else if (spaceBarCursorEnabled && isSpaceBarKey(trackedPointer.downKey)) {
                 val dx = move.position.x - trackedPointer.down.position.x
                 val dy = move.position.y - trackedPointer.down.position.y
-                if (abs(dx) >= spaceBarScrubDeadzonePx && abs(dx) > abs(dy)) {
+                val downNorm = trackedPointer.down.position.normalized(size)
+                val moveNorm = move.position.normalized(size)
+                if (shouldActivateSpaceBarScrub(
+                        downNormX = downNorm.x,
+                        downNormY = downNorm.y,
+                        moveNormY = moveNorm.y,
+                        keyBounds = trackedPointer.downKey.bounds,
+                        dxPx = dx,
+                        dyPx = dy,
+                        deadzonePx = spaceBarScrubDeadzonePx,
+                    )
+                ) {
                     val moveRight = dx > 0f
                     val allowed = if (moveRight) spaceBarCursorRightEnabled else spaceBarCursorLeftEnabled
                     if (allowed) {

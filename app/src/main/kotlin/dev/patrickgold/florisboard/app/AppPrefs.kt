@@ -408,7 +408,7 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
         )
         val glideWeightPercent = int(
             key = "llm__glide_weight_percent",
-            default = 45,
+            default = 65,
         )
         val personalStylePriming = boolean(
             key = "llm__personal_style_priming",

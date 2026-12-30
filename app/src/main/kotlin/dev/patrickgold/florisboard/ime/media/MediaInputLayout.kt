@@ -110,6 +110,11 @@ fun MediaInputLayout(
                     output = ImeActions.Backspace,
                     modifier = Modifier.fillMaxHeight(),
                 )
+                ImeKeyButton(
+                    elementName = FlorisImeUi.MediaBottomRowButton.elementName,
+                    output = ImeActions.Enter,
+                    modifier = Modifier.fillMaxHeight(),
+                )
             }
         }
     }

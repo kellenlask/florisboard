@@ -292,7 +292,7 @@ fun InferenceLabScreen() {
                     prefs.llm.threadCount,
                     shapes = ListItemDefaults.segmentedShapes(6, count),
                     title = "LLM CPU threads",
-                    valueLabel = { "$it threads (default 4)" },
+                    valueLabel = { "$it ${if (it == 1) "thread" else "threads"} (default 1)" },
                     min = 1,
                     max = 6,
                     stepIncrement = 1,

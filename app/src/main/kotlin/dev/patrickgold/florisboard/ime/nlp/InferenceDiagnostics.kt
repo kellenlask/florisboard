@@ -305,6 +305,7 @@ object InferenceDiagnostics {
 
     private var lastGlide: GlideSwipeTrace? = null
     private var lastTap: TapQueryTrace? = null
+    private var totalCommitTraces = 0
     private var totalGlideCommits = 0
     private var totalGlideBackspaces = 0
     private var totalSmartbarReplacements = 0
@@ -405,7 +406,8 @@ object InferenceDiagnostics {
             lastGlide = trace
             if (trace.isCommit) {
                 appendBounded(recentGlides, trace, MAX_RECENT_GLIDES)
-                shouldSampleMem = (recentGlides.size % 10 == 0)
+                totalCommitTraces++
+                shouldSampleMem = (totalCommitTraces % 50 == 0)
             }
             publishLocked()
         }
@@ -428,7 +430,9 @@ object InferenceDiagnostics {
             }
             PerfLogger.logEvent("swipe", fields)
             if (shouldSampleMem) {
-                recordMemorySample("periodic_10_swipes")
+                PerfLogger.runAsync {
+                    recordMemorySample("periodic_50_swipes")
+                }
             }
         }
     }
@@ -825,6 +829,7 @@ object InferenceDiagnostics {
             recentShadowDisagreements.clear()
             lastGlide = null
             lastTap = null
+            totalCommitTraces = 0
             totalGlideCommits = 0
             totalGlideBackspaces = 0
             totalSmartbarReplacements = 0

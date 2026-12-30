@@ -51,19 +51,9 @@ enum class LlmModelChoice(
     val fileName: String,
 ) {
     SMOLLM2_135M(
-        displayName = "SmolLM2-135M (97 MB · fastest)",
+        displayName = "SmolLM2-135M (97 MB · bundled)",
         assetPath = "models/smollm2-135m-q4_k_m.gguf",
         fileName = "smollm2-135m-q4_k_m.gguf",
-    ),
-    SMOLLM2_360M(
-        displayName = "SmolLM2-360M (259 MB · balanced)",
-        assetPath = "models/smollm2-360m-q4_k_m.gguf",
-        fileName = "smollm2-360m-q4_k_m.gguf",
-    ),
-    QWEN25_05B(
-        displayName = "Qwen2.5-0.5B (380 MB · smartest)",
-        assetPath = "models/qwen2.5-0.5b-q4_k_m.gguf",
-        fileName = "qwen2.5-0.5b-q4_k_m.gguf",
     ),
     CUSTOM(
         displayName = "Custom (.gguf file)",
@@ -118,6 +108,8 @@ class LlmPredictor(private val context: Context) {
     @Volatile
     private var lastEvaluatedKey: String? = null
     @Volatile
+    private var cachedTopNextWordsKey: String? = null
+    @Volatile
     private var cachedTopNextWords: List<Pair<String, Float>> = emptyList()
     @Volatile
     private var loadedModelLabel: String = "none"
@@ -129,6 +121,13 @@ class LlmPredictor(private val context: Context) {
 
     init {
         PerfLogger.init(context)
+        // Reclaim storage from deprecated bundled GGUF models if extracted earlier
+        scope.launch {
+            val modelsDir = File(context.filesDir, "models")
+            listOf("smollm2-360m-q4_k_m.gguf", "qwen2.5-0.5b-q4_k_m.gguf").forEach { obsolete ->
+                File(modelsDir, obsolete).takeIf { it.exists() }?.delete()
+            }
+        }
     }
 
     val isReady: Boolean
@@ -257,6 +256,23 @@ class LlmPredictor(private val context: Context) {
         val normalizedCtx = normalizeContextForPrompt(textBefore)
         return withContext(llmDispatcher) {
             evalContextInternal(normalizedCtx)
+            if (cachedTopNextWordsKey != normalizedCtx) {
+                val handle = nativeHandle
+                if (handle != 0L) {
+                    val rawTop = synchronized(evalLock) {
+                        if (nativeHandle != handle) emptyArray() else KBoardLlmNative.getTopNextWords(handle, 24)
+                    }
+                    cachedTopNextWords = rawTop.mapNotNull { entry ->
+                        val tab = entry.indexOf('\t')
+                        if (tab <= 0) null else {
+                            val w = entry.substring(0, tab)
+                            val lp = entry.substring(tab + 1).toFloatOrNull() ?: -15f
+                            w to lp
+                        }
+                    }
+                    cachedTopNextWordsKey = normalizedCtx
+                }
+            }
             cachedTopNextWords.take(maxCount)
         }
     }
@@ -359,16 +375,8 @@ class LlmPredictor(private val context: Context) {
             val evalMs = KBoardLlmNative.evalContext(handle, fullPrompt)
             if (evalMs >= 0f) {
                 evalStats = KBoardLlmNative.getLastEvalStats(handle)
-                val rawTop = KBoardLlmNative.getTopNextWords(handle, 24)
-                cachedTopNextWords = rawTop.mapNotNull { entry ->
-                    val tab = entry.indexOf('\t')
-                    if (tab <= 0) null else {
-                        val w = entry.substring(0, tab)
-                        val lp = entry.substring(tab + 1).toFloatOrNull() ?: -15f
-                        w to lp
-                    }
-                }
                 lastEvaluatedKey = normalizedContext
+                cachedTopNextWordsKey = null
             }
             evalMs
         }
@@ -558,6 +566,7 @@ class LlmPredictor(private val context: Context) {
             loadedModelLabel = label
             loadedModelLoadMs = loadMs
             lastEvaluatedKey = null
+            cachedTopNextWordsKey = null
             cachedTopNextWords = emptyList()
         }
         _statusFlow.value = LlmStatus.Ready(modelLabel = label, loadMs = loadMs)
@@ -586,6 +595,7 @@ class LlmPredictor(private val context: Context) {
             loadedModelLabel = "none"
             loadedModelLoadMs = 0f
             lastEvaluatedKey = null
+            cachedTopNextWordsKey = null
             cachedTopNextWords = emptyList()
             h
         }

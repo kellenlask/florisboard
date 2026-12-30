@@ -253,14 +253,6 @@ fun InferenceLabScreen() {
                             label = LlmModelChoice.SMOLLM2_135M.displayName,
                         )
                         entry(
-                            key = LlmModelChoice.SMOLLM2_360M,
-                            label = LlmModelChoice.SMOLLM2_360M.displayName,
-                        )
-                        entry(
-                            key = LlmModelChoice.QWEN25_05B,
-                            label = LlmModelChoice.QWEN25_05B.displayName,
-                        )
-                        entry(
                             key = LlmModelChoice.CUSTOM,
                             label = if (customModelName.isNotBlank()) {
                                 "Custom ($customModelName)"

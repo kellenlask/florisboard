@@ -229,6 +229,15 @@ object PerfLogger {
         }
     }
 
+    fun runAsync(block: () -> Unit) {
+        writerExecutor.execute {
+            try {
+                block()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     fun getLogSizeBytes(): Long {
         val a = logFile?.takeIf { it.exists() }?.length() ?: 0L
         val b = rotatedLogFile?.takeIf { it.exists() }?.length() ?: 0L

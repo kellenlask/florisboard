@@ -392,7 +392,7 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
     inner class Llm {
         val engineMode = enum(
             key = "llm__engine_mode",
-            default = PredictionEngineMode.NGRAM_ONLY,
+            default = PredictionEngineMode.LLM_HYBRID,
         )
         val modelChoice = enum(
             key = "llm__model_choice",

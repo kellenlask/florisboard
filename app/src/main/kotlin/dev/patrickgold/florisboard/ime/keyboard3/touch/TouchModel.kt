@@ -29,6 +29,8 @@ import org.k3lp.lib.meta.source.SourceFileRef
 import org.k3lp.lib.text.K3Descriptor
 import org.k3lp.lib.text.K3String
 import org.k3lp.lib.text.K3StringOrDescriptor
+import kotlin.math.abs
+import kotlin.math.hypot
 import org.k3lp.lib.text.asK3String
 import org.k3lp.model.K3Model
 import org.k3lp.model.flick.K3Flick
@@ -68,12 +70,8 @@ class TouchKeyboard(
     val minDeviceWidthMm: Int,
 ) {
     fun findKey(layerId: K3LayerId, position: Offset): TouchKey? {
-        val layer = if (layerId == ImeLayerIds.Caps) {
-            layers[layerId] ?: layers[ImeLayerIds.Shift] ?: layers[ImeLayerIds.Base]
-        } else {
-            layers[layerId] ?: layers[ImeLayerIds.Base]
-        }
-        if (layer == null || !NormalizedBounds.contains(position)) {
+        val layer = resolveLayer(layerId) ?: return null
+        if (!NormalizedBounds.contains(position)) {
             return null
         }
         // TODO improve runtime of this
@@ -85,8 +83,85 @@ class TouchKeyboard(
         return null
     }
 
+    /**
+     * Adaptive invisible hitbox lookup for tap typing:
+     * - Dead-center taps (inner 58% of a letter key) ALWAYS resolve directly to that key.
+     * - Border/gutter taps (outer 42% near adjacent letters) subtly bias toward neighboring
+     *   letters with higher dictionary continuation probability ([nextLetterWeights] for `a..z`).
+     */
+    fun findKeyAdaptive(
+        layerId: K3LayerId,
+        position: Offset,
+        nextLetterWeights: FloatArray?,
+    ): TouchKey? {
+        val direct = findKey(layerId, position) ?: return null
+        if (nextLetterWeights == null || nextLetterWeights.size != 26) return direct
+
+        val directLetterIdx = singleAsciiLetterIndex(direct)
+        if (directLetterIdx < 0) return direct
+
+        val b = direct.bounds
+        val halfW = b.width * 0.5f
+        val halfH = b.height * 0.5f
+        if (halfW <= 0f || halfH <= 0f) return direct
+
+        // Inner core protection: deliberate taps inside the central 58% of a key never shift
+        val relX = abs(position.x - b.center.x) / halfW
+        val relY = abs(position.y - b.center.y) / halfH
+        if (relX <= ADAPTIVE_CORE_RATIO && relY <= ADAPTIVE_CORE_RATIO) {
+            return direct
+        }
+
+        val layer = resolveLayer(layerId) ?: return direct
+        var bestKey = direct
+        var bestScore = Float.POSITIVE_INFINITY
+        val maxDistX = b.width * 1.05f
+        val maxDistY = b.height * 1.05f
+
+        for (candidate in layer.keys) {
+            val idx = singleAsciiLetterIndex(candidate)
+            if (idx < 0) continue
+            val cb = candidate.bounds
+            val dx = abs(position.x - cb.center.x)
+            val dy = abs(position.y - cb.center.y)
+            if (dx > maxDistX || dy > maxDistY) continue
+
+            val normDist = hypot(dx / cb.width.coerceAtLeast(1e-5f), dy / cb.height.coerceAtLeast(1e-5f))
+            // Only consider keys whose center is genuinely adjacent to the touch point
+            if (candidate !== direct && normDist > ADAPTIVE_NEIGHBOR_MAX_NORM_DIST) continue
+
+            val weight = nextLetterWeights[idx].coerceIn(0f, 1f)
+            val effectiveScore = normDist - ADAPTIVE_HITBOX_MAX_BIAS * weight
+            if (effectiveScore < bestScore) {
+                bestScore = effectiveScore
+                bestKey = candidate
+            }
+        }
+        return bestKey
+    }
+
+    private fun resolveLayer(layerId: K3LayerId): TouchLayer? {
+        return if (layerId == ImeLayerIds.Caps) {
+            layers[layerId] ?: layers[ImeLayerIds.Shift] ?: layers[ImeLayerIds.Base]
+        } else {
+            layers[layerId] ?: layers[ImeLayerIds.Base]
+        }
+    }
+
+    private fun singleAsciiLetterIndex(key: TouchKey): Int {
+        if (key.attrs.gap || key.attrs.layerId != null) return -1
+        val str = (key.attrs.output as? K3String)?.toText() ?: return -1
+        if (str.length != 1) return -1
+        val ch = str[0].lowercaseChar()
+        val idx = ch - 'a'
+        return if (idx in 0..25) idx else -1
+    }
+
     companion object {
         val NormalizedBounds = Rect(Offset.Zero, Size(1f, 1f))
+        internal const val ADAPTIVE_CORE_RATIO = 0.58f
+        internal const val ADAPTIVE_HITBOX_MAX_BIAS = 0.24f
+        internal const val ADAPTIVE_NEIGHBOR_MAX_NORM_DIST = 0.88f
 
         val Empty = TouchKeyboard(
             layers = mapOf(

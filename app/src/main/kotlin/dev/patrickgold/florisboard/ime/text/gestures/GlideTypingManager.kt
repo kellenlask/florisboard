@@ -293,6 +293,12 @@ class GlideTypingManager(context: Context) : GlideTypingGesture.Listener {
                     imeController.updateState {
                         commitGesture(topWord)
                     }
+                    val emojiExtras = nlpManager.getContextualEmojiSuggestions(topWord, maxCount = 2)
+                    if (emojiExtras.isNotEmpty()) {
+                        val wordSlots = (maxSuggestionsToShow - emojiExtras.size).coerceAtLeast(2)
+                        nlpManager.suggestDirectly(suggestionList.take(wordSlots) + emojiExtras)
+                        return@withContext
+                    }
                 }
                 nlpManager.suggestDirectly(suggestionList)
             }

@@ -248,6 +248,10 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
             key = "emoji__suggestion_enabled",
             default = true,
         )
+        val contextualSuggestions = boolean(
+            key = "emoji__contextual_suggestions",
+            default = true,
+        )
         val suggestionType = enum(
             key = "emoji__suggestion_type",
             default = EmojiSuggestionType.LEADING_COLON,
@@ -799,6 +803,10 @@ abstract class FlorisPreferenceModel : PreferenceModel() {
         val shiftKeyBehavior = enum(
             key = "typing__shift_key_behavior",
             default = ShiftKeyBehavior.CAPSLOCK_BY_DOUBLE_TAP,
+        )
+        val adaptiveHitboxesEnabled = boolean(
+            key = "typing__adaptive_hitboxes_enabled",
+            default = true,
         )
     }
 

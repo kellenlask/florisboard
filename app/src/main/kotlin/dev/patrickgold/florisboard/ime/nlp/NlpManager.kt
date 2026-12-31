@@ -228,19 +228,27 @@ class NlpManager(context: Context) {
         val newJob = scope.launch {
             val isPrivate = imeController.snapshotState().flags.isIncognitoMode
             val maxCandidates = prefs.suggestion.maxSuggestionCount.get().coerceIn(3, 8)
+            val textBefore = content.surroundingText.textBefore
+            val isExplicitColonQuery = prefs.emoji.suggestionType.get().prefix.let { p ->
+                p.isNotEmpty() && textBefore.substringAfterLast(' ').startsWith(p)
+            }
             val emojiSuggestions = when {
                 prefs.emoji.suggestionEnabled.get() -> {
                     emojiSuggestionProvider.suggest(
                         subtype = subtype,
                         content = content,
-                        maxCandidateCount = prefs.emoji.suggestionCandidateMaxCount.get(),
+                        maxCandidateCount = if (isExplicitColonQuery) {
+                            prefs.emoji.suggestionCandidateMaxCount.get()
+                        } else {
+                            2
+                        },
                         isPrivateSession = isPrivate,
                     )
                 }
                 else -> emptyList()
             }
             val suggestions = when {
-                emojiSuggestions.isNotEmpty() && prefs.emoji.suggestionType.get().prefix.isNotEmpty() -> {
+                emojiSuggestions.isNotEmpty() && isExplicitColonQuery -> {
                     emptyList()
                 }
                 else -> {
@@ -255,8 +263,19 @@ class NlpManager(context: Context) {
             internalSuggestionsGuard.withLock {
                 if (internalSuggestions.first < reqTime) {
                     internalSuggestions = reqTime to buildList {
-                        addAll(emojiSuggestions)
-                        addAll(suggestions)
+                        if (isExplicitColonQuery) {
+                            addAll(emojiSuggestions)
+                            addAll(suggestions)
+                        } else {
+                            // Keep word corrections / "+ word" in primary slots, append contextual emojis cleanly
+                            val wordSlots = if (emojiSuggestions.isNotEmpty()) {
+                                (maxCandidates - emojiSuggestions.size).coerceAtLeast(2)
+                            } else {
+                                maxCandidates
+                            }
+                            addAll(suggestions.take(wordSlots))
+                            addAll(emojiSuggestions)
+                        }
                     }
                 }
             }
@@ -380,6 +399,22 @@ class NlpManager(context: Context) {
     }
 
     fun getDictionarySize(subtype: Subtype): Int = latinLanguageProvider.getDictionarySizeSync(subtype)
+
+    fun getNextLetterWeightsSync(subtype: Subtype, prefix: String): FloatArray? =
+        latinLanguageProvider.getNextLetterWeightsSync(subtype, prefix)
+
+    fun getContextualEmojiSuggestions(word: String, maxCount: Int = 2): List<SuggestionCandidate> {
+        if (!prefs.emoji.suggestionEnabled.get() || !prefs.emoji.contextualSuggestions.get()) {
+            return emptyList()
+        }
+        return emojiSuggestionProvider.suggestContextualForWord(word, maxCount)
+    }
+
+    fun notifyEmojiSuggestionAccepted(subtype: Subtype, candidate: EmojiSuggestionCandidate) {
+        scope.launch {
+            emojiSuggestionProvider.notifySuggestionAccepted(subtype, candidate)
+        }
+    }
 
     fun getSuppressedWords(): List<String> = latinLanguageProvider.getSuppressedWordsList()
 

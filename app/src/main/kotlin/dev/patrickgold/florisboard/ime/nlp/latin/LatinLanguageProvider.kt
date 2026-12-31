@@ -99,7 +99,12 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
     private val engineByLanguage = guardedByLock { mutableMapOf<String, WordSuggestionEngine>() }
     private val localeByLanguage = guardedByLock { mutableMapOf<String, Locale>() }
     private val wordFreqSnapshotByLanguage = ConcurrentHashMap<String, Map<String, Int>>()
+    private val engineSnapshotByLanguage = ConcurrentHashMap<String, WordSuggestionEngine>()
     private val shortcutsByLanguage = ConcurrentHashMap<String, Map<String, List<Pair<String, Int>>>>()
+    @Volatile
+    private var cachedNextLetterKey: String? = null
+    @Volatile
+    private var cachedNextLetterWeights: FloatArray? = null
     private val personalModelByLanguage = ConcurrentHashMap<String, PersonalLanguageModel>()
     private val saveJobsByLanguage = ConcurrentHashMap<String, Job>()
     @Volatile
@@ -232,6 +237,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                 locales[lang] = locale
             }
             wordFreqSnapshotByLanguage[lang] = freqSnapshot
+            engineSnapshotByLanguage[lang] = engine
+            cachedNextLetterKey = null
             shortcutsByLanguage[lang] = shortcutsMap
             loadedMap
         }
@@ -628,6 +635,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
             wordListByLanguage.withLock { it[lang] = newList }
             engineByLanguage.withLock { it[lang] = newEngine }
             wordFreqSnapshotByLanguage[lang] = mapCopy
+            engineSnapshotByLanguage[lang] = newEngine
+            cachedNextLetterKey = null
             val model = getOrCreatePersonalModel(lang, locale)
             model.rememberDisplayCase(word)
             model.recordWord(word, weight = 1.5f)
@@ -702,6 +711,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
                     wordListByLanguage.withLock { it[lang] = newList }
                     engineByLanguage.withLock { it[lang] = newEngine }
                     wordFreqSnapshotByLanguage[lang] = mapCopy
+                    engineSnapshotByLanguage[lang] = newEngine
+                    cachedNextLetterKey = null
                 }
                 tryOrNull { glideTypingManager.refreshDictionary() }
             }
@@ -777,6 +788,19 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         return wordFreqSnapshotByLanguage[lang]?.size ?: 0
     }
 
+    fun getNextLetterWeightsSync(subtype: Subtype, prefix: String): FloatArray? {
+        val lang = langCodeFor(subtype)
+        val engine = engineSnapshotByLanguage[lang] ?: return null
+        val cacheKey = "$lang|$prefix"
+        if (cachedNextLetterKey == cacheKey) {
+            return cachedNextLetterWeights
+        }
+        val weights = engine.computeNextLetterWeights(prefix)
+        cachedNextLetterKey = cacheKey
+        cachedNextLetterWeights = weights
+        return weights
+    }
+
     fun getSuppressedWordsList(): List<String> {
         return getSuppressedWordsSet().sorted()
     }
@@ -792,6 +816,8 @@ class LatinLanguageProvider(context: Context) : SpellingProvider, SuggestionProv
         wordListByLanguage.withLock { it.clear() }
         engineByLanguage.withLock { it.clear() }
         wordFreqSnapshotByLanguage.clear()
+        engineSnapshotByLanguage.clear()
+        cachedNextLetterKey = null
         tryOrNull { glideTypingManager.refreshDictionary() }
     }
 

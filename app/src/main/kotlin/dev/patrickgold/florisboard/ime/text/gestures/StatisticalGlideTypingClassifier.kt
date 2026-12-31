@@ -332,7 +332,13 @@ class StatisticalGlideTypingClassifier(
             else -> prunerCache.get(currentSubtype)
         }
         if (cached == null) {
-            this.pruner = Pruner(PRUNING_LENGTH_BASE, PRUNING_LENGTH_RATIO, this.words, keysByCharacter)
+            this.pruner = Pruner(
+                PRUNING_LENGTH_BASE,
+                PRUNING_LENGTH_RATIO,
+                this.words,
+                keysByCharacter,
+                frequencyProvider = { w -> frequencyProvider(currentSubtype, w) },
+            )
             prunerCache.put(currentSubtype, this.pruner)
         } else {
             this.pruner = cached
@@ -484,11 +490,20 @@ class StatisticalGlideTypingClassifier(
         val ctxScale = weights.contextBoostScale
         val turnWeight = weights.turnCoverageWeight
         val baseAcronymPenalty = weights.acronymPenalty
+        val extSigmaSq = EXTREMITY_SIGMA * EXTREMITY_SIGMA
+        val covSigmaSq = KEY_COVERAGE_SIGMA * KEY_COVERAGE_SIGMA
+        val turnSigmaSq = TURN_SIGMA * TURN_SIGMA
+        val invKeyW = 1f / keyW
+        val invKeyH = 1f / keyH
+        val invRadius = 1f / radius
 
         for (i in remainingWords.indices) {
             val word = remainingWords[i]
-            val templates = pruner.getIdealTemplates(word, keysByCharacter)
-            if (templates.isEmpty()) continue
+            val cutoff = if (candidateScores.size >= poolLimit) {
+                candidateScores[poolLimit - 1]
+            } else {
+                Float.NEGATIVE_INFINITY
+            }
 
             val rawFreqNorm = frequencyProvider(subtype, word).toFloat()
             val freqPrior = (((rawFreqNorm * 255f) - 128f) / 127f).coerceIn(0f, 1f)
@@ -501,6 +516,10 @@ class StatisticalGlideTypingClassifier(
                 0f
             }
             val freqTerm = freqWeight * freqPrior
+            val priorSum = freqTerm + scaledContextBoost - acronymPenalty
+
+            val templates = pruner.getIdealTemplates(word, keysByCharacter)
+            if (templates.isEmpty()) continue
 
             var bestWordScore = Float.NEGATIVE_INFINITY
             var bestShape = 0f
@@ -511,40 +530,73 @@ class StatisticalGlideTypingClassifier(
             var bestTurn = 0f
             for (t in templates.indices) {
                 val template = templates[t]
+                val effectiveCutoff = max(cutoff, bestWordScore)
 
-                // 1. Shape log-likelihood
-                val avgShapeDist = calcMeanEuclideanDistance(template.normalized, normalizedUserGesture)
-                val shapeNorm = avgShapeDist / SHAPE_SIGMA
-                val shapeTerm = SHAPE_WEIGHT * (-0.5f * shapeNorm * shapeNorm)
+                // Exact branch-and-bound: every geometric term is <= 0, so we evaluate the
+                // cheapest terms first (extremity + length -> location -> shape -> DP coverage -> DP turns)
+                // and abort immediately the instant the upper bound drops below effectiveCutoff.
 
-                // 2. Location log-likelihood (anisotropically normalized by key width & height)
-                val avgLocDist = calcAnisotropicLocationDistance(template.resampled, userGesture, keyW, keyH)
-                val locNorm = avgLocDist / LOCATION_SIGMA
-                val locTerm = LOCATION_WEIGHT * (-0.5f * locNorm * locNorm)
-
-                // 3. Start & end key anchor log-likelihood (anisotropic)
-                val startDx = (userStartX - template.startKey.centerX) / keyW
-                val startDy = (userStartY - template.startKey.centerY) / keyH
-                val endDx = (userEndX - template.endKey.centerX) / keyW
-                val endDy = (userEndY - template.endKey.centerY) / keyH
+                // 1. Start & end key anchor log-likelihood (O(1))
+                val startDx = (userStartX - template.startKey.centerX) * invKeyW
+                val startDy = (userStartY - template.startKey.centerY) * invKeyH
+                val endDx = (userEndX - template.endKey.centerX) * invKeyW
+                val endDy = (userEndY - template.endKey.centerY) * invKeyH
                 val startDistSq = startDx * startDx + startDy * startDy
                 val endDistSq = endDx * endDx + endDy * endDy
-                val extSigmaSq = EXTREMITY_SIGMA * EXTREMITY_SIGMA
                 val extTerm = EXTREMITY_WEIGHT * (-0.5f * (startDistSq + endDistSq) / extSigmaSq)
 
-                // 4. Scale-aware path-length difference log-likelihood
-                val templateLenInRadii = template.length / radius
-                val lenDiff = abs(userLength - template.length) / radius
+                // 2. Scale-aware path-length difference log-likelihood (O(1))
+                val templateLenInRadii = template.length * invRadius
+                val lenDiff = abs(userLength - template.length) * invRadius
                 val lenSigma = LENGTH_SIGMA_BASE + LENGTH_SIGMA_RATIO * templateLenInRadii
                 val lenNorm = lenDiff / lenSigma
                 val lenTerm = LENGTH_WEIGHT * (-0.5f * lenNorm * lenNorm)
+
+                val upper0 = priorSum + extTerm + lenTerm
+                if (upper0 <= effectiveCutoff) continue
+
+                // 3. Location log-likelihood with exact stride-8-first early abort
+                val maxLocSum = if (effectiveCutoff == Float.NEGATIVE_INFINITY) {
+                    Float.POSITIVE_INFINITY
+                } else {
+                    val budget = upper0 - effectiveCutoff
+                    SAMPLING_POINTS * LOCATION_SIGMA * sqrt(2f * budget / LOCATION_WEIGHT)
+                }
+                val avgLocDist = calcAnisotropicLocationDistanceBounded(
+                    template.resampled, userGesture, invKeyW, invKeyH, maxLocSum
+                )
+                if (avgLocDist.isNaN()) continue
+                val locNorm = avgLocDist / LOCATION_SIGMA
+                val locTerm = LOCATION_WEIGHT * (-0.5f * locNorm * locNorm)
+
+                val upper1 = upper0 + locTerm
+                if (upper1 <= effectiveCutoff) continue
+
+                // 4. Shape log-likelihood with exact stride-8-first early abort
+                val maxShapeSum = if (effectiveCutoff == Float.NEGATIVE_INFINITY) {
+                    Float.POSITIVE_INFINITY
+                } else {
+                    val budget = upper1 - effectiveCutoff
+                    SAMPLING_POINTS * SHAPE_SIGMA * sqrt(2f * budget / SHAPE_WEIGHT)
+                }
+                val avgShapeDist = calcMeanEuclideanDistanceBounded(
+                    template.normalized, normalizedUserGesture, maxShapeSum
+                )
+                if (avgShapeDist.isNaN()) continue
+                val shapeNorm = avgShapeDist / SHAPE_SIGMA
+                val shapeTerm = SHAPE_WEIGHT * (-0.5f * shapeNorm * shapeNorm)
+
+                val upper2 = upper1 + shapeTerm
+                if (upper2 <= effectiveCutoff) continue
 
                 // 5. Globally optimal monotonic key-sequence coverage log-likelihood (DP alignment - recall)
                 val excessKeyMissSq = calcOrderedKeyCoverageErrorSq(
                     template.keySequence, userGesture, keyW, keyH, dpBufA, dpBufB
                 )
-                val covSigmaSq = KEY_COVERAGE_SIGMA * KEY_COVERAGE_SIGMA
                 val covTerm = KEY_COVERAGE_WEIGHT * (-0.5f * excessKeyMissSq / covSigmaSq)
+
+                val upper3 = upper2 + covTerm
+                if (upper3 <= effectiveCutoff) continue
 
                 // 6. Turning-point precision log-likelihood: candidate polyline must explain sharp bends made by user
                 val turnMissSq = if (turnCount > 0 && turnWeight > 0f) {
@@ -554,12 +606,9 @@ class StatisticalGlideTypingClassifier(
                 } else {
                     0f
                 }
-                val turnSigmaSq = TURN_SIGMA * TURN_SIGMA
                 val turnTerm = turnWeight * (-0.5f * turnMissSq / turnSigmaSq)
 
-                val totalScore =
-                    shapeTerm + locTerm + extTerm + lenTerm + covTerm + turnTerm +
-                    freqTerm + scaledContextBoost - acronymPenalty
+                val totalScore = upper3 + turnTerm
 
                 if (totalScore > bestWordScore) {
                     bestWordScore = totalScore
@@ -754,29 +803,64 @@ class StatisticalGlideTypingClassifier(
         gesture.clear()
     }
 
-    private fun calcMeanEuclideanDistance(g1: Gesture, g2: Gesture): Float {
+    /**
+     * Exact 64-point mean Euclidean distance with stride-8-first sampling and early abort:
+     * sums the 8 coarse landmarks first so mismatched shapes exceed [maxSum] immediately,
+     * then finishes the remaining 56 points for exact parity on survivors.
+     */
+    private fun calcMeanEuclideanDistanceBounded(g1: Gesture, g2: Gesture, maxSum: Float): Float {
         var total = 0f
-        for (i in 0 until SAMPLING_POINTS) {
+        // Coarse pass: 8 evenly spaced landmarks
+        var i = 0
+        while (i < SAMPLING_POINTS) {
             val dx = g1.getX(i) - g2.getX(i)
             val dy = g1.getY(i) - g2.getY(i)
             total += sqrt(dx * dx + dy * dy)
+            i += 8
+        }
+        if (total > maxSum) return Float.NaN
+
+        // Fine pass: remaining 56 points with periodic bound checks
+        for (block in 0 until SAMPLING_POINTS step 8) {
+            for (k in 1 until 8) {
+                val idx = block + k
+                val dx = g1.getX(idx) - g2.getX(idx)
+                val dy = g1.getY(idx) - g2.getY(idx)
+                total += sqrt(dx * dx + dy * dy)
+            }
+            if (total > maxSum) return Float.NaN
         }
         return total / SAMPLING_POINTS
     }
 
-    private fun calcAnisotropicLocationDistance(
+    /**
+     * Exact 64-point anisotropic location distance with stride-8-first sampling and early abort.
+     */
+    private fun calcAnisotropicLocationDistanceBounded(
         g1: Gesture,
         g2: Gesture,
-        keyW: Float,
-        keyH: Float,
+        invW: Float,
+        invH: Float,
+        maxSum: Float,
     ): Float {
-        val invW = 1f / keyW
-        val invH = 1f / keyH
         var total = 0f
-        for (i in 0 until SAMPLING_POINTS) {
+        var i = 0
+        while (i < SAMPLING_POINTS) {
             val dx = (g1.getX(i) - g2.getX(i)) * invW
             val dy = (g1.getY(i) - g2.getY(i)) * invH
             total += sqrt(dx * dx + dy * dy)
+            i += 8
+        }
+        if (total > maxSum) return Float.NaN
+
+        for (block in 0 until SAMPLING_POINTS step 8) {
+            for (k in 1 until 8) {
+                val idx = block + k
+                val dx = (g1.getX(idx) - g2.getX(idx)) * invW
+                val dy = (g1.getY(idx) - g2.getY(idx)) * invH
+                total += sqrt(dx * dx + dy * dy)
+            }
+            if (total > maxSum) return Float.NaN
         }
         return total / SAMPLING_POINTS
     }
@@ -976,6 +1060,7 @@ class StatisticalGlideTypingClassifier(
         private val lengthRatioThreshold: Float,
         words: List<String>,
         keysByCharacter: SparseArrayCompat<GlideKey>,
+        frequencyProvider: (String) -> Double = { 0.0 },
     ) {
         private class WordBucket(
             val words: Array<String>,
@@ -1218,9 +1303,15 @@ class StatisticalGlideTypingClassifier(
                 val sList = groupedStraight[packed]!!
                 val lList = groupedLoop[packed]!!
                 val n = wList.size
-                val sArr = FloatArray(n) { sList[it] }
-                val lArr = FloatArray(n) { lList[it] }
-                wordTree[packed] = WordBucket(wList.toTypedArray(), sArr, lArr)
+                // Order each bucket by descending frequency so branch-and-bound establishes
+                // a tight top-K cutoff in the first ~24 candidates.
+                val order = Array(n) { it }
+                val freqs = DoubleArray(n) { frequencyProvider(wList[it]) }
+                order.sortByDescending { freqs[it] }
+                val wArr = Array(n) { wList[order[it]] }
+                val sArr = FloatArray(n) { sList[order[it]] }
+                val lArr = FloatArray(n) { lList[order[it]] }
+                wordTree[packed] = WordBucket(wArr, sArr, lArr)
             }
         }
     }

@@ -52,6 +52,7 @@ class WordSuggestionEngine(
     private val foldedIndex: HashMap<String, MutableList<Int>>
     private val indicesByLength: Array<IntArray>
     private val prefix2Index: HashMap<Int, IntArray>
+    private val initialLetterWeights: FloatArray
 
     init {
         val sortedEntries = wordFreqMap.entries.sortedByDescending { it.value }
@@ -124,6 +125,82 @@ class WordSuggestionEngine(
                 prefix2Offsets[key] = off + 1
             }
         }
+
+        // Precompute word-initial letter distribution a..z for O(1) adaptive hitboxes at word start
+        val initMass = FloatArray(26)
+        val initLimit = min(count, 4000)
+        for (i in 0 until initLimit) {
+            val fw = foldedWords[i]
+            if (fw.isNotEmpty()) {
+                val idx = fw[0] - 'a'
+                if (idx in 0..25) {
+                    val f = ((freqs[i] - 120).coerceAtLeast(1)).toFloat()
+                    initMass[idx] += f * f
+                }
+            }
+        }
+        initialLetterWeights = normalizeLetterWeights(initMass)
+    }
+
+    /**
+     * Computes normalized `[0f..1f]` continuation weights for ASCII letters `'a'..'z'` given
+     * the currently typed prefix [rawPrefix]. Used by adaptive invisible key hitboxes on tap-down.
+     */
+    fun computeNextLetterWeights(rawPrefix: String): FloatArray {
+        val folded = foldWord(rawPrefix.trim().lowercase(locale))
+        if (folded.isEmpty()) return initialLetterWeights
+
+        val mass = FloatArray(26)
+        if (folded.length == 1) {
+            val c0 = folded[0]
+            for (c1 in 'a'..'z') {
+                val bucket = prefix2Index[packPrefix2(c0, c1)] ?: continue
+                var bucketMass = 0f
+                val limit = min(bucket.size, 8)
+                for (b in 0 until limit) {
+                    val f = ((freqs[bucket[b]] - 120).coerceAtLeast(1)).toFloat()
+                    bucketMass += f * f
+                }
+                mass[c1 - 'a'] = bucketMass
+            }
+            return normalizeLetterWeights(mass)
+        }
+
+        val bucket = prefix2Index[packPrefix2(folded[0], folded[1])] ?: return mass
+        val targetIdx = folded.length
+        var matched = 0
+        for (b in bucket.indices) {
+            val i = bucket[b]
+            val fw = foldedWords[i]
+            if (fw.length > targetIdx && fw.startsWith(folded)) {
+                val idx = fw[targetIdx] - 'a'
+                if (idx in 0..25) {
+                    val f = ((freqs[i] - 120).coerceAtLeast(1)).toFloat()
+                    mass[idx] += f * f
+                    matched++
+                    if (matched >= 48) break
+                }
+            }
+        }
+        return normalizeLetterWeights(mass)
+    }
+
+    private fun normalizeLetterWeights(raw: FloatArray): FloatArray {
+        var maxVal = 0f
+        for (v in raw) {
+            if (v > maxVal) maxVal = v
+        }
+        if (maxVal <= 0f) return raw
+        val out = FloatArray(26)
+        val denom = kotlin.math.ln(1f + maxVal)
+        for (i in 0 until 26) {
+            if (raw[i] > 0f) {
+                // Log-compressed ratio keeps high-probability continuations strong without
+                // collapsing valid second-best letters to zero.
+                out[i] = (kotlin.math.ln(1f + raw[i]) / denom).coerceIn(0f, 1f)
+            }
+        }
+        return out
     }
 
     fun canonicalWord(lowerWord: String): String? = canonicalByLower[lowerWord]

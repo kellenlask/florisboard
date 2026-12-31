@@ -53,7 +53,7 @@ fun TypingScreen() {
     ) { contentPadding ->
         ScrollableScreenColumn(contentPadding) {
             SegmentedListColumn(title = stringRes(R.string.pref__typing_caps_group__title)) {
-                val count = 5
+                val count = 6
                 SwitchPreference(
                     prefs.typing.autoCapitalization,
                     shapes = ListItemDefaults.segmentedShapes(0, count),
@@ -74,14 +74,20 @@ fun TypingScreen() {
                     enabledIf = { prefs.typing.autoCapitalizeStandaloneI isEqualTo true },
                 )
                 SwitchPreference(
-                    prefs.typing.rememberCapsLockState,
+                    prefs.typing.adaptiveHitboxesEnabled,
                     shapes = ListItemDefaults.segmentedShapes(3, count),
+                    title = "Adaptive invisible key hitboxes",
+                    summary = "Subtly bias border taps toward dictionary-probable next letters without moving keys visually",
+                )
+                SwitchPreference(
+                    prefs.typing.rememberCapsLockState,
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
                     title = stringRes(R.string.pref__correction__remember_caps_lock_state__label),
                     summary = stringRes(R.string.pref__correction__remember_caps_lock_state__summary),
                 )
                 ListPreference(
                     prefs.typing.shiftKeyBehavior,
-                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    shapes = ListItemDefaults.segmentedShapes(5, count),
                     title = stringRes(R.string.pref__typing__shift_key_behavior__label),
                     entries = enumDisplayEntriesOf(ShiftKeyBehavior::class),
                 )
@@ -89,7 +95,7 @@ fun TypingScreen() {
 
             SegmentedListColumn(title = "Suggestions & Language Model") {
                 val countOffset = if (AndroidVersion.ATLEAST_API30_R) 1 else 0
-                val count = 6 + countOffset
+                val count = 7 + countOffset
                 SwitchPreference(
                     prefs.suggestion.enabled,
                     shapes = ListItemDefaults.segmentedShapes(0, count),
@@ -103,9 +109,16 @@ fun TypingScreen() {
                     summary = "Suggest likely next words after space using personal and bundled n-grams",
                     enabledIf = { prefs.suggestion.enabled isEqualTo true },
                 )
+                SwitchPreference(
+                    prefs.emoji.contextualSuggestions,
+                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    title = "Live contextual emoji suggestions",
+                    summary = "Surface matching emojis in the Smartbar when typing or gliding keywords like fire, pizza, or thanks",
+                    enabledIf = { prefs.suggestion.enabled isEqualTo true },
+                )
                 DialogSliderPreference(
                     prefs.suggestion.maxSuggestionCount,
-                    shapes = ListItemDefaults.segmentedShapes(2, count),
+                    shapes = ListItemDefaults.segmentedShapes(3, count),
                     title = "Max Smartbar suggestions",
                     valueLabel = { "$it words" },
                     min = 3,
@@ -115,27 +128,27 @@ fun TypingScreen() {
                 )
                 SwitchPreference(
                     prefs.suggestion.personalLearningEnabled,
-                    shapes = ListItemDefaults.segmentedShapes(3, count),
+                    shapes = ListItemDefaults.segmentedShapes(4, count),
                     title = "Personal language model",
                     summary = "Learn your frequent words, bigrams, and trigrams locally on-device",
                 )
                 SwitchPreference(
                     prefs.suggestion.bundledNgramsEnabled,
-                    shapes = ListItemDefaults.segmentedShapes(4, count),
+                    shapes = ListItemDefaults.segmentedShapes(5, count),
                     title = "Bundled English n-grams",
                     summary = "Use built-in conversational bigrams & trigrams to disambiguate swipes and predict next words",
                 )
                 if (AndroidVersion.ATLEAST_API30_R) {
                     SwitchPreference(
                         prefs.suggestion.api30InlineSuggestionsEnabled,
-                        shapes = ListItemDefaults.segmentedShapes(5, count),
+                        shapes = ListItemDefaults.segmentedShapes(6, count),
                         title = stringRes(R.string.pref__suggestion__api30_inline_suggestions_enabled__label),
                         summary = stringRes(R.string.pref__suggestion__api30_inline_suggestions_enabled__summary),
                     )
                 }
                 ListPreference(
                     prefs.suggestion.incognitoMode,
-                    shapes = ListItemDefaults.segmentedShapes(5 + countOffset, count),
+                    shapes = ListItemDefaults.segmentedShapes(6 + countOffset, count),
                     icon = ImageVector.vectorResource(id = R.drawable.ic_incognito),
                     title = stringRes(R.string.pref__suggestion__incognito_mode__label),
                     entries = enumDisplayEntriesOf(IncognitoMode::class),

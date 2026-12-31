@@ -48,6 +48,7 @@ import dev.patrickgold.florisboard.ime.media.emoji.EmojiSuggestionType
 import dev.patrickgold.florisboard.ime.nlp.BreakIterators
 import dev.patrickgold.florisboard.ime.nlp.AddWordSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.ClipboardSuggestionCandidate
+import dev.patrickgold.florisboard.ime.nlp.EmojiSuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.InferenceDiagnostics
 import dev.patrickgold.florisboard.ime.nlp.SuggestionCandidate
 import dev.patrickgold.florisboard.ime.nlp.WordSuggestionCandidate
@@ -760,6 +761,28 @@ class ImeController(
         fun emitCompletion(candidate: SuggestionCandidate): Boolean {
             val text = candidate.text.toString()
             if (text.isEmpty() || state.editor.info.isRawInputEditor) return false
+
+            if (candidate is EmojiSuggestionCandidate) {
+                val textBefore = state.content.surroundingText.textBefore
+                val colonPrefix = prefs.emoji.suggestionType.get().prefix
+                val tokenStart = textBefore.lastIndexOfAny(charArrayOf(' ', '\n', '\t')) + 1
+                val activeToken = textBefore.substring(tokenStart)
+                if (colonPrefix.isNotEmpty() && activeToken.startsWith(colonPrefix) && state.content.selection.isCollapsed()) {
+                    // Explicit :shortcode replacement (e.g. ":fire" -> "🔥")
+                    replaceCharactersBeforeCursor(activeToken.length, text)
+                } else {
+                    // Contextual emoji suggestion: append after the current word without replacing it
+                    val needsSpace = textBefore.isNotEmpty() && !textBefore.last().isWhitespace()
+                    val emitStr = if (needsSpace) " $text" else text
+                    super.emitText(emitStr.asK3String())
+                    expectedContentQueue.push(state.content)
+                    reevaluateInputShiftState()
+                }
+                clearLastGestureCommit()
+                nlpManagerOrNull?.notifyEmojiSuggestionAccepted(subtypeManager.activeSubtype, candidate)
+                nlpManagerOrNull?.clearSuggestions()
+                return true
+            }
 
             if (lastGestureCommitLength > 0 && state.content.selection.isCollapsed()) {
                 val replacement = if (lastGestureHadLeadingSpace) " $text" else text

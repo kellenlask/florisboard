@@ -66,11 +66,17 @@ struct LlmEngine {
     std::vector<llama_token> cached_tokens;
     std::vector<float> log_probs;
 
+    struct WordScoreSpec {
+        llama_token first_tok = LLAMA_TOKEN_NULL;
+        float multi_token_penalty = 0.0f;
+    };
+
     // Pre-decoded vocabulary metadata built once at load time for microsecond lookups
     std::vector<std::string> word_start_words; // trimmed word for valid leading-space word tokens
     std::vector<llama_token> word_start_ids;
     std::unordered_map<std::string, llama_token> exact_word_to_token;
     std::unordered_map<std::string, llama_token> lower_word_to_token;
+    std::unordered_map<std::string, WordScoreSpec> word_score_cache;
 
     ~LlmEngine() {
         if (batch) llama_batch_ext_free(batch);
@@ -106,24 +112,86 @@ struct LlmEngine {
         LOGI("Indexed %zu leading-space word tokens out of %d vocab", word_start_ids.size(), vocab_size);
     }
 
-    llama_token resolve_word_token(const std::string & word) {
-        auto it_exact = exact_word_to_token.find(word);
-        if (it_exact != exact_word_to_token.end()) return it_exact->second;
+    WordScoreSpec resolve_word_spec(const std::string & word) {
+        auto it_cached = word_score_cache.find(word);
+        if (it_cached != word_score_cache.end()) return it_cached->second;
 
+        // 1. Exact-case single leading-space token (best match for proper nouns, "I", common words)
+        auto it_exact = exact_word_to_token.find(word);
+        if (it_exact != exact_word_to_token.end()) {
+            WordScoreSpec spec{it_exact->second, 0.0f};
+            word_score_cache.emplace(word, spec);
+            return spec;
+        }
+
+        // 2. Lowercase single leading-space token
         std::string low = to_ascii_lower(word);
         auto it_low = lower_word_to_token.find(low);
-        if (it_low != lower_word_to_token.end()) return it_low->second;
+        if (it_low != lower_word_to_token.end()) {
+            WordScoreSpec spec{it_low->second, 0.0f};
+            word_score_cache.emplace(word, spec);
+            return spec;
+        }
 
-        // Multi-subword word: tokenize " " + word and cache its first subword token
+        // 3. Multi-token BPE word / contraction: tokenize " " + word and apply calibrated continuation prior
         std::string spaced = " " + word;
         llama_token tmp[8];
         int32_t n = llama_tokenize(vocab, spaced.c_str(), static_cast<int32_t>(spaced.size()), tmp, 8, false, false);
-        if (n > 0) {
-            exact_word_to_token.emplace(word, tmp[0]);
-            return tmp[0];
+        if (n <= 0) {
+            WordScoreSpec none{LLAMA_TOKEN_NULL, 0.0f};
+            word_score_cache.emplace(word, none);
+            return none;
         }
-        exact_word_to_token.emplace(word, LLAMA_TOKEN_NULL);
-        return LLAMA_TOKEN_NULL;
+        if (n == 1) {
+            WordScoreSpec spec{tmp[0], 0.0f};
+            word_score_cache.emplace(word, spec);
+            return spec;
+        }
+
+        char p0_buf[128];
+        char p1_buf[128];
+        int32_t p0_len = llama_token_to_piece(vocab, tmp[0], p0_buf, sizeof(p0_buf), 0, false);
+        int32_t p1_len = llama_token_to_piece(vocab, tmp[1], p1_buf, sizeof(p1_buf), 0, false);
+        std::string p0 = (p0_len > 0 && p0_len < static_cast<int32_t>(sizeof(p0_buf)))
+            ? std::string(p0_buf, static_cast<size_t>(p0_len))
+            : "";
+        std::string p1 = (p1_len > 0 && p1_len < static_cast<int32_t>(sizeof(p1_buf)))
+            ? std::string(p1_buf, static_cast<size_t>(p1_len))
+            : "";
+
+        std::string lead = (!p0.empty() && p0[0] == ' ') ? p0.substr(1) : p0;
+        std::string lead_low = to_ascii_lower(lead);
+        float coverage = word.empty()
+            ? 0.0f
+            : std::min(1.0f, static_cast<float>(lead.size()) / static_cast<float>(word.size()));
+
+        bool is_contraction = (n == 2 && !p1.empty() && p1[0] == '\'');
+        float penalty = 0.0f;
+        if (is_contraction) {
+            // Contraction stems like "didn"+"'t", "shouldn"+"'t" have ~0.99 continuation probability,
+            // while standalone pronouns/modals ("we"+"'ll", "can"+"'t") need a moderate discount so
+            // they don't tie with or hijack the bare pronoun when bare "we" is intended.
+            bool is_negation_stem = (lead_low.size() >= 3 && lead_low.back() == 'n' &&
+                (lead_low == "didn" || lead_low == "don" || lead_low == "doesn" ||
+                 lead_low == "isn" || lead_low == "aren" || lead_low == "wasn" ||
+                 lead_low == "weren" || lead_low == "hasn" || lead_low == "haven" ||
+                 lead_low == "hadn" || lead_low == "wouldn" || lead_low == "couldn" ||
+                 lead_low == "shouldn" || lead_low == "won" || lead_low == "ain"));
+            penalty = is_negation_stem ? -0.25f : -1.05f;
+        } else {
+            // Guard against short common prefixes ("in", "a", "to", "re") falsely boosting unrelated
+            // multi-token words ("inanimate", "aardvark") with the short word's sky-high log-prob.
+            bool is_short_standalone = (lead_low.size() <= 3 && lower_word_to_token.count(lead_low) > 0);
+            if (is_short_standalone) {
+                penalty = -2.20f * (1.0f - coverage) - 0.90f * static_cast<float>(n - 1);
+            } else {
+                penalty = -1.10f * (1.0f - coverage) - 0.55f * static_cast<float>(n - 1);
+            }
+        }
+
+        WordScoreSpec spec{tmp[0], penalty};
+        word_score_cache.emplace(word, spec);
+        return spec;
     }
 
     float eval_context(const std::string & prompt) {
@@ -426,9 +494,10 @@ Java_org_florisboard_libnative_KBoardLlmNative_nativeScoreWords(
                 if (!jw) continue;
                 const char * wc = env->GetStringUTFChars(jw, nullptr);
                 if (wc) {
-                    llama_token tid = engine->resolve_word_token(wc);
-                    if (tid >= 0 && tid < engine->vocab_size) {
-                        scores[static_cast<size_t>(i)] = engine->log_probs[static_cast<size_t>(tid)];
+                    LlmEngine::WordScoreSpec spec = engine->resolve_word_spec(wc);
+                    if (spec.first_tok >= 0 && spec.first_tok < engine->vocab_size) {
+                        scores[static_cast<size_t>(i)] =
+                            engine->log_probs[static_cast<size_t>(spec.first_tok)] + spec.multi_token_penalty;
                     }
                     env->ReleaseStringUTFChars(jw, wc);
                 }

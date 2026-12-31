@@ -40,6 +40,8 @@ import androidx.compose.ui.util.fastFold
 import androidx.compose.ui.util.fastForEach
 import dev.patrickgold.florisboard.app.FlorisPreferenceStore
 import dev.patrickgold.florisboard.glideTypingManager
+import dev.patrickgold.florisboard.nlpManager
+import dev.patrickgold.florisboard.subtypeManager
 import dev.patrickgold.florisboard.ime.keyboard3.ImeActions
 import dev.patrickgold.florisboard.ime.keyboard3.ImeController
 import dev.patrickgold.florisboard.ime.keyboard3.LocalImeController
@@ -151,6 +153,8 @@ class PointerTracker(
     val spaceBarScrubDeadzonePx: Float,
     val spaceBarScrubStepPx: Float,
     val glideTriggerKeyWidthFactor: Float = DEFAULT_GLIDE_KEY_WIDTH_FACTOR,
+    val adaptiveHitboxesEnabled: Boolean = false,
+    val nextLetterWeightsProvider: (String) -> FloatArray? = { null },
 ) {
     private val spaceBarCursorEnabled: Boolean
         get() = spaceBarCursorLeftEnabled || spaceBarCursorRightEnabled
@@ -250,8 +254,20 @@ class PointerTracker(
         }
         pendingGlidePoints.clear()
 
-        val downLayerId = imeController.snapshotState().touchLayerId
-        val downKey = touchKeyboard.findKey(downLayerId, down.position.normalized(size)) ?: return
+        val imeState = imeController.snapshotState()
+        val downLayerId = imeState.touchLayerId
+        val normDownPos = down.position.normalized(size)
+        val downKey = if (
+            adaptiveHitboxesEnabled &&
+            downLayerId.isTextLayer() &&
+            !imeState.editor.info.isRawInputEditor &&
+            imeState.flags.keyVariation == KeyVariation.NORMAL
+        ) {
+            val prefix = extractTrailingLetters(imeState.content.surroundingText.textBefore)
+            touchKeyboard.findKeyAdaptive(downLayerId, normDownPos, nextLetterWeightsProvider(prefix))
+        } else {
+            touchKeyboard.findKey(downLayerId, normDownPos)
+        } ?: return
 
         val timingOptions = interactionController.activeTimingOptions.value
         val keyRepeatTimeout = timingOptions.getKeyRepeatTimeout(downKey.attrs.output)
@@ -673,6 +689,15 @@ class PointerTracker(
         return Offset(x / size.width, y / size.height)
     }
 
+    private fun extractTrailingLetters(textBefore: String): String {
+        if (textBefore.isEmpty()) return ""
+        var start = textBefore.length
+        while (start > 0 && textBefore[start - 1].isLetter()) {
+            start--
+        }
+        return if (start < textBefore.length) textBefore.substring(start) else ""
+    }
+
     context(scope: CoroutineScope)
     private fun launchExtendedLongPressJob(
         longPressTimeout: Duration,
@@ -715,9 +740,12 @@ fun rememberPointerTracker(
     val imeController = LocalImeController.current
     val interactionController = LocalInteractionController.current
     val glideTypingManager by context.glideTypingManager()
+    val nlpManager by context.nlpManager()
+    val subtypeManager by context.subtypeManager()
 
     val glideEnabled by prefs.glide.enabled.collectAsState()
     val glideTriggerPercent by prefs.glide.triggerKeyWidthPercent.collectAsState()
+    val adaptiveHitboxesEnabled by prefs.typing.adaptiveHitboxesEnabled.collectAsState()
     val showSimplePopups by prefs.keyboard.popupEnabled.collectAsState()
     val spaceBarSwipeLeft by prefs.gestures.spaceBarSwipeLeft.collectAsState()
     val spaceBarSwipeRight by prefs.gestures.spaceBarSwipeRight.collectAsState()
@@ -735,6 +763,7 @@ fun rememberPointerTracker(
         touchKeyboard,
         glideEnabled,
         glideTriggerKeyWidthFactor,
+        adaptiveHitboxesEnabled,
         showSimplePopups,
         spaceBarCursorLeftEnabled,
         spaceBarCursorRightEnabled,
@@ -754,6 +783,10 @@ fun rememberPointerTracker(
             spaceBarScrubDeadzonePx = spaceBarScrubDeadzonePx,
             spaceBarScrubStepPx = spaceBarScrubStepPx,
             glideTriggerKeyWidthFactor = glideTriggerKeyWidthFactor,
+            adaptiveHitboxesEnabled = adaptiveHitboxesEnabled,
+            nextLetterWeightsProvider = { prefix ->
+                nlpManager.getNextLetterWeightsSync(subtypeManager.activeSubtype, prefix)
+            },
         )
     }
 
